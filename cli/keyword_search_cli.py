@@ -1,4 +1,6 @@
 import argparse
+from lib.search_utils import load_movies
+from lib.keyword_search import keyword_search
 
 
 def main() -> None:
@@ -13,6 +15,9 @@ def main() -> None:
     match args.command:
         case "search":
             print(f'Searching for: {args.query}')
+            movies_list: list[dict] = keyword_search(load_movies(), args.query)
+            for i, movie in enumerate(movies_list, 1):
+                print(f'{i}. {movie["title"]}')
         case _:
             parser.print_help()
 
