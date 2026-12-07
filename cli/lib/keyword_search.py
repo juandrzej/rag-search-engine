@@ -1,23 +1,19 @@
 import string
+import pickle
 from nltk.stem import PorterStemmer
-from lib.search_utils import load_movies, load_stopwords
+from lib.search_utils import load_movies, load_stopwords, PROJECT_ROOT
 
 _PUNCT_TABLE = str.maketrans('', '', string.punctuation)
 
 def _clean(text: str) -> str:
     return text.lower().translate(_PUNCT_TABLE)
 
+_STOPWORDS = {_clean(sw) for sw in load_stopwords()}
+_STEMMER = PorterStemmer()
+
 def _tokens(text: str) -> list[str]:
-    clean_tokens = _clean(text).split()
-
-    if load_stopwords():
-        clean_stopwords = {_clean(sw) for sw in load_stopwords()}
-        clean_tokens = [t for t in clean_tokens if t not in clean_stopwords]
-
-    stemmer = PorterStemmer()
-    clean_tokens = [stemmer.stem(t) for t in clean_tokens]
-
-    return clean_tokens
+    clean_tokens = [t for t in _clean(text).split() if t not in _STOPWORDS]
+    return [_STEMMER.stem(t) for t in clean_tokens]
 
 def keyword_search(query: str, limit: int = 5) -> list[dict]:
     movies: list[dict] = load_movies()
@@ -30,3 +26,41 @@ def keyword_search(query: str, limit: int = 5) -> list[dict]:
             if len(matches) >= limit:
                 break
     return matches
+
+class InvertedIndex:
+    def __init__(self) -> None:
+        self.index: dict[str, set[int]] = {}
+        self.docmap: dict[int, dict] = {}
+
+    def __add_document(self, doc_id, text) -> None:
+        tokens = _tokens(text)
+        for token in tokens:
+            self.index.setdefault(token, set()).add(doc_id)
+
+    def get_documents(self, term) -> list[int]:
+        return sorted(self.index.get(term, set()))
+
+    def build(self) -> None:
+        movies: list[dict] = load_movies()
+        for movie in movies:
+            self.__add_document(movie['id'], f'{movie["title"]} {movie["description"]}')
+            self.docmap[movie['id']] = movie
+
+    def save(self) -> None:
+        # First make sure cache dir exists
+        cache_dir = PROJECT_ROOT / 'cache'
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+        # Save those lovely pickles
+        with open(cache_dir / 'index.pkl', 'wb') as f:
+            pickle.dump(self.index, f)
+
+        with open(cache_dir / 'docmap.pkl', 'wb') as f:
+            pickle.dump(self.docmap, f)
+
+def build_command() -> InvertedIndex:
+    ii = InvertedIndex()
+    ii.build()
+    ii.save()
+    return ii
+
