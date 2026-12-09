@@ -110,6 +110,8 @@ class InvertedIndex:
         term_match_doc_count = len(self.index.get(token, set()))
         return math.log((total_doc_count + 1) / (term_match_doc_count + 1))
 
+    def get_tf_idf(self, doc_id: int, term: str) -> float:
+        return self.get_tf(doc_id, term) * self.get_idf(term)
 
 
 def build_command() -> InvertedIndex:

@@ -21,6 +21,9 @@ def main() -> None:
     tf_parser.add_argument('term', type=str, help='TF term')
     idf_parser = subparsers.add_parser('idf', help='Search terms IDF')
     idf_parser.add_argument('term', type=str, help='IDF term')
+    tfidf_parser = subparsers.add_parser('tfidf', help='Search terms TF-IDF')
+    tfidf_parser.add_argument('doc_id', type=int, help='TF-IDF doc_id')
+    tfidf_parser.add_argument('term', type=str, help='TF-IDF term')
     subparsers.add_parser('build', help='Build the inverted index and save it to disk.')
 
     args = parser.parse_args()
@@ -41,6 +44,11 @@ def main() -> None:
         case 'idf':
             if (ii := _load_index()) is None: return
             print(f"Inverse document frequency of '{args.term}': {ii.get_idf(args.term):.2f}")
+
+        case 'tfidf':
+            if (ii := _load_index()) is None: return
+            tf_idf = ii.get_tf_idf(args.doc_id, args.term)
+            print(f"TF-IDF score of '{args.term}' in document '{args.doc_id}': {tf_idf:.2f}")
 
         case 'build':
             build_command()
