@@ -1,5 +1,7 @@
 import string
 import pickle
+import math
+from collections import Counter
 from nltk.stem import PorterStemmer
 from lib.search_utils import load_movies, load_stopwords, PROJECT_ROOT
 
@@ -14,6 +16,12 @@ _STEMMER = PorterStemmer()
 def _tokens(text: str) -> list[str]:
     clean_tokens = [t for t in _clean(text).split() if t not in _STOPWORDS]
     return [_STEMMER.stem(t) for t in clean_tokens]
+
+def _tokenize_term(term: str) -> str:
+    tokens = _tokens(term)
+    if len(tokens) != 1:
+        raise ValueError(f"Expected a single token, got {len(tokens)}: {tokens}")
+    return tokens[0]
 
 # def keyword_search(query: str, limit: int = 5) -> list[dict]:
 #     movies: list[dict] = load_movies()
@@ -31,13 +39,15 @@ class InvertedIndex:
     def __init__(self) -> None:
         self.index: dict[str, set[int]] = {}
         self.docmap: dict[int, dict] = {}
+        self.term_frequencies: dict[int, Counter] = {}
 
-    def __add_document(self, doc_id, text) -> None:
+    def __add_document(self, doc_id: int, text: str) -> None:
         tokens = _tokens(text)
         for token in tokens:
             self.index.setdefault(token, set()).add(doc_id)
+        self.term_frequencies.setdefault(doc_id, Counter()).update(tokens)
 
-    def get_documents(self, term) -> list[int]:
+    def get_documents(self, term: str) -> list[int]:
         return sorted(self.index.get(term, set()))
 
     def build(self) -> None:
@@ -58,6 +68,9 @@ class InvertedIndex:
         with open(cache_dir / 'docmap.pkl', 'wb') as f:
             pickle.dump(self.docmap, f)
 
+        with open(cache_dir / 'term_frequencies.pkl', 'wb') as f:
+            pickle.dump(self.term_frequencies, f)
+
     def load(self) -> None:
         cache_dir = PROJECT_ROOT / 'cache'
 
@@ -66,6 +79,9 @@ class InvertedIndex:
 
         with open(cache_dir / 'docmap.pkl', 'rb') as f:
             self.docmap = pickle.load(f)
+
+        with open(cache_dir / 'term_frequencies.pkl', 'rb') as f:
+            self.term_frequencies = pickle.load(f)
 
     def search(self, query: str, limit: int = 5) -> list[dict]:
         if limit <= 0:
@@ -84,6 +100,15 @@ class InvertedIndex:
                     return matches
         return matches
 
+    def get_tf(self, doc_id: int, term: str) -> int:
+        token = _tokenize_term(term)
+        return self.term_frequencies.get(doc_id, Counter())[token]
+
+    def get_idf(self, term: str) -> float:
+        token = _tokenize_term(term)
+        total_doc_count = len(self.docmap)
+        term_match_doc_count = len(self.index.get(token, set()))
+        return math.log((total_doc_count + 1) / (term_match_doc_count + 1))
 
 
 
