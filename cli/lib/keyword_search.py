@@ -24,6 +24,15 @@ def _tokenize_term(term: str) -> str:
     return tokens[0]
 
 BM25_K1 = 1.5
+BM25_B = 0.75
+CACHE_DIR = PROJECT_ROOT / 'cache'
+CACHE_FILES = {
+    "index.pkl": "index",
+    "docmap.pkl": "docmap",
+    "term_frequencies.pkl": "term_frequencies",
+    "doc_lengths.pkl": "doc_lengths",
+}
+
 
 # def keyword_search(query: str, limit: int = 5) -> list[dict]:
 #     movies: list[dict] = load_movies()
@@ -42,12 +51,14 @@ class InvertedIndex:
         self.index: dict[str, set[int]] = {}
         self.docmap: dict[int, dict] = {}
         self.term_frequencies: dict[int, Counter] = {}
+        self.doc_lengths: dict = {}
 
     def __add_document(self, doc_id: int, text: str) -> None:
         tokens = _tokens(text)
         for token in tokens:
             self.index.setdefault(token, set()).add(doc_id)
         self.term_frequencies.setdefault(doc_id, Counter()).update(tokens)
+        self.doc_lengths[doc_id] = len(tokens)
 
     def get_documents(self, term: str) -> list[int]:
         return sorted(self.index.get(term, set()))
@@ -60,30 +71,17 @@ class InvertedIndex:
 
     def save(self) -> None:
         # First make sure cache dir exists
-        cache_dir = PROJECT_ROOT / 'cache'
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
-        # Save those lovely pickles
-        with open(cache_dir / 'index.pkl', 'wb') as f:
-            pickle.dump(self.index, f)
-
-        with open(cache_dir / 'docmap.pkl', 'wb') as f:
-            pickle.dump(self.docmap, f)
-
-        with open(cache_dir / 'term_frequencies.pkl', 'wb') as f:
-            pickle.dump(self.term_frequencies, f)
+        for filename, attr in CACHE_FILES.items():
+            with open(CACHE_DIR / filename, 'wb') as f:
+                pickle.dump(getattr(self, attr), f)
 
     def load(self) -> None:
-        cache_dir = PROJECT_ROOT / 'cache'
+        for filename, attr in CACHE_FILES.items():
+            with open(CACHE_DIR / filename, 'rb') as f:
+                setattr(self, attr, pickle.load(f))
 
-        with open(cache_dir / 'index.pkl', 'rb') as f:
-            self.index = pickle.load(f)
-
-        with open(cache_dir / 'docmap.pkl', 'rb') as f:
-            self.docmap = pickle.load(f)
-
-        with open(cache_dir / 'term_frequencies.pkl', 'rb') as f:
-            self.term_frequencies = pickle.load(f)
 
     def search(self, query: str, limit: int = 5) -> list[dict]:
         if limit <= 0:
@@ -124,9 +122,19 @@ class InvertedIndex:
         term_match_doc_count = self._doc_freq(token)
         return math.log((total_doc_count - term_match_doc_count + 0.5) / (term_match_doc_count + 0.5) + 1)
 
-    def get_bm25_tf(self, doc_id: int, term: str, k1=BM25_K1) -> float:
+    def __get_avg_doc_length(self) -> float:
+        if len(self.doc_lengths) == 0:
+            return 0.0
+        return sum(self.doc_lengths.values()) / len(self.doc_lengths)
+
+    def get_bm25_tf(self, doc_id: int, term: str, k1: float = BM25_K1, b: float = BM25_B) -> float:
         tf = self.get_tf(doc_id, term)
-        return (tf * (k1 + 1)) / (tf + k1)
+        if self.__get_avg_doc_length() > 0:
+            length_norm = 1 - b + b * (self.doc_lengths.get(doc_id, 0) / self.__get_avg_doc_length())
+        else:
+            length_norm = 1
+        return (tf * (k1 + 1)) / (tf + k1 * length_norm)
+
 
 
 def build_command() -> InvertedIndex:
