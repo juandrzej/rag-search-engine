@@ -23,6 +23,8 @@ def _tokenize_term(term: str) -> str:
         raise ValueError(f"Expected a single token, got {len(tokens)}: {tokens}")
     return tokens[0]
 
+BM25_K1 = 1.5
+
 # def keyword_search(query: str, limit: int = 5) -> list[dict]:
 #     movies: list[dict] = load_movies()
 #     matches: list[dict] = []
@@ -100,6 +102,9 @@ class InvertedIndex:
                     return matches
         return matches
 
+    def _doc_freq(self, token: str) -> int:
+        return len(self.index.get(token, set()))
+
     def get_tf(self, doc_id: int, term: str) -> int:
         token = _tokenize_term(term)
         return self.term_frequencies.get(doc_id, Counter())[token]
@@ -107,11 +112,21 @@ class InvertedIndex:
     def get_idf(self, term: str) -> float:
         token = _tokenize_term(term)
         total_doc_count = len(self.docmap)
-        term_match_doc_count = len(self.index.get(token, set()))
+        term_match_doc_count = self._doc_freq(token)
         return math.log((total_doc_count + 1) / (term_match_doc_count + 1))
 
     def get_tf_idf(self, doc_id: int, term: str) -> float:
         return self.get_tf(doc_id, term) * self.get_idf(term)
+
+    def get_bm25_idf(self, term: str) -> float:
+        token = _tokenize_term(term)
+        total_doc_count = len(self.docmap)
+        term_match_doc_count = self._doc_freq(token)
+        return math.log((total_doc_count - term_match_doc_count + 0.5) / (term_match_doc_count + 0.5) + 1)
+
+    def get_bm25_tf(self, doc_id: int, term: str, k1=BM25_K1) -> float:
+        tf = self.get_tf(doc_id, term)
+        return (tf * (k1 + 1)) / (tf + k1)
 
 
 def build_command() -> InvertedIndex:
