@@ -1,0 +1,267 @@
+import argparse
+from lib.keyword_search import InvertedIndex, build_command, BM25_K1, BM25_B
+
+def _load_index() -> InvertedIndex | None:
+    ii = InvertedIndex()
+    try:
+        ii.load()
+    except FileNotFoundError:
+        print('Cached files not found. Run "build" first.')
+        return None
+    return ii
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description='Keyword Search CLI')
+    subparsers = parser.add_subparsers(dest='command', help='Available commands')
+
+    search_parser = subparsers.add_parser('search', help='Search movies using keywords')
+    search_parser.add_argument('query', type=str, help='Search query')
+
+    tf_parser = subparsers.add_parser('tf', help='Search terms frequency')
+    tf_parser.add_argument('doc_id', type=int, help='TF doc_id')
+    tf_parser.add_argument('term', type=str, help='TF term')
+
+    idf_parser = subparsers.add_parser('idf', help='Search terms IDF')
+    idf_parser.add_argument('term', type=str, help='IDF term')
+
+    tfidf_parser = subparsers.add_parser('tfidf', help='Search terms TF-IDF')
+    tfidf_parser.add_argument('doc_id', type=int, help='TF-IDF doc_id')
+    tfidf_parser.add_argument('term', type=str, help='TF-IDF term')
+
+    bm25_idf_parser = subparsers.add_parser('bm25idf', help='Get BM25 IDF score for a given term')
+    bm25_idf_parser.add_argument('term', type=str, help='Term to get BM25 IDF score for')
+
+    bm25_tf_parser = subparsers.add_parser('bm25tf', help='Get BM25 TF score for a given document ID and term')
+    bm25_tf_parser.add_argument('doc_id', type=int, help='Document ID')
+    bm25_tf_parser.add_argument('term', type=str, help='Term to get BM25 TF score for')
+    bm25_tf_parser.add_argument('k1', type=float, nargs='?', default=BM25_K1, help='Tunable BM25 K1 parameter')
+    bm25_tf_parser.add_argument('b', type=float, nargs='?', default=BM25_B, help='Tunable BM25 b parameter')
+
+    bm25search_parser = subparsers.add_parser('bm25search', help='Search movies using full BM25 scoring')
+    bm25search_parser.add_argument('query', type=str, help='Search query')
+
+    subparsers.add_parser('build', help='Build the inverted index and save it to disk.')
+
+    args = parser.parse_args()
+
+    match args.command:
+        case 'search':
+            if (ii := _load_index()) is None: return
+
+            print(f'Searching for: {args.query}')
+            movies_list: list[dict] = ii.search(args.query)
+            for i, movie in enumerate(movies_list, 1):
+                print(f'{i}. {movie["title"]} ; {movie["id"]}')
+
+        case 'tf':
+            if (ii := _load_index()) is None: return
+            print(ii.get_tf(args.doc_id, args.term))
+
+        case 'idf':
+            if (ii := _load_index()) is None: return
+            idf = ii.get_idf(args.term)
+            print(f"Inverse document frequency of '{args.term}': {idf:.2f}")
+
+        case 'tfidf':
+            if (ii := _load_index()) is None: return
+            tf_idf = ii.get_tf_idf(args.doc_id, args.term)
+            print(f"TF-IDF score of '{args.term}' in document '{args.doc_id}': {tf_idf:.2f}")
+
+        case 'bm25idf':
+            if (ii := _load_index()) is None: return
+            bm25idf = ii.get_bm25_idf(args.term)
+            print(f"BM25 IDF score of '{args.term}': {bm25idf:.2f}")
+
+        case 'bm25tf':
+            if (ii := _load_index()) is None: return
+            bm25tf = ii.get_bm25_tf(args.doc_id, args.term, k1=args.k1, b=args.b)
+            print(f"BM25 TF score of '{args.term}' in document '{args.doc_id}': {bm25tf:.2f}")
+
+        case 'bm25search':
+            if (ii := _load_index()) is None: return
+
+            print(f'Searching for: {args.query}')
+            movies_scores: dict[int, float] = ii.bm25_search(args.query)
+            movies_list = [
+                f'({doc_id}) {ii.docmap[doc_id]["title"]} - Score: {score:.2f}'
+                for doc_id, score in movies_scores.items()
+            ]
+            for i, movie in enumerate(movies_list, 1):
+                print(f'{i}. {movie}')
+        case 'build':
+            build_command()
+        case _:
+            parser.print_help()
+
+
+if __name__ == '__main__':
+    main()
+import string
+import pickle
+import math
+from collections import Counter, defaultdict
+from nltk.stem import PorterStemmer
+from lib.search_utils import load_movies, load_stopwords, PROJECT_ROOT
+
+_PUNCT_TABLE = str.maketrans('', '', string.punctuation)
+
+def _clean(text: str) -> str:
+    return text.lower().translate(_PUNCT_TABLE)
+
+_STOPWORDS = {_clean(sw) for sw in load_stopwords()}
+_STEMMER = PorterStemmer()
+
+def _tokens(text: str) -> list[str]:
+    clean_tokens = [t for t in _clean(text).split() if t not in _STOPWORDS]
+    return [_STEMMER.stem(t) for t in clean_tokens]
+
+def _tokenize_term(term: str) -> str:
+    tokens = _tokens(term)
+    if len(tokens) != 1:
+        raise ValueError(f"Expected a single token, got {len(tokens)}: {tokens}")
+    return tokens[0]
+
+BM25_K1 = 1.5
+BM25_B = 0.75
+CACHE_DIR = PROJECT_ROOT / 'cache'
+CACHE_FILES = {
+    "index.pkl": "index",
+    "docmap.pkl": "docmap",
+    "term_frequencies.pkl": "term_frequencies",
+    "doc_lengths.pkl": "doc_lengths",
+}
+
+
+# def keyword_search(query: str, limit: int = 5) -> list[dict]:
+#     movies: list[dict] = load_movies()
+#     matches: list[dict] = []
+#     query_tokens = _tokens(query)
+#
+#     for movie in movies:
+#         if any(q in t for q in query_tokens for t in _tokens(movie['title'])):
+#             matches.append(movie)
+#             if len(matches) >= limit:
+#                 break
+#     return matches
+
+class InvertedIndex:
+    def __init__(self) -> None:
+        self.index: dict[str, set[int]] = {}
+        self.docmap: dict[int, dict] = {}
+        self.term_frequencies: dict[int, Counter] = {}
+        self.doc_lengths: dict = {}
+
+    def __add_document(self, doc_id: int, text: str) -> None:
+        tokens = _tokens(text)
+        for token in tokens:
+            self.index.setdefault(token, set()).add(doc_id)
+        self.term_frequencies.setdefault(doc_id, Counter()).update(tokens)
+        self.doc_lengths[doc_id] = len(tokens)
+
+    def get_documents(self, term: str) -> list[int]:
+        return sorted(self.index.get(term, set()))
+
+    def build(self) -> None:
+        movies: list[dict] = load_movies()
+        for movie in movies:
+            self.__add_document(movie['id'], f'{movie["title"]} {movie["description"]}')
+            self.docmap[movie['id']] = movie
+
+    def save(self) -> None:
+        # First make sure cache dir exists
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+        for filename, attr in CACHE_FILES.items():
+            with open(CACHE_DIR / filename, 'wb') as f:
+                pickle.dump(getattr(self, attr), f)
+
+    def load(self) -> None:
+        for filename, attr in CACHE_FILES.items():
+            with open(CACHE_DIR / filename, 'rb') as f:
+                setattr(self, attr, pickle.load(f))
+
+
+    def search(self, query: str, limit: int = 5) -> list[dict]:
+        if limit <= 0:
+            return []
+        matches: list[dict] = []
+        seen: set[int] = set()
+
+        for token in _tokens(query):
+            for doc_id in self.get_documents(token):
+                if doc_id in seen:
+                    continue
+
+                seen.add(doc_id)
+                matches.append(self.docmap[doc_id])
+                if len(matches) >= limit:
+                    return matches
+        return matches
+
+    def _doc_freq(self, token: str) -> int:
+        return len(self.index.get(token, set()))
+
+    def get_tf(self, doc_id: int, term: str) -> int:
+        token = _tokenize_term(term)
+        return self.term_frequencies.get(doc_id, Counter())[token]
+
+    def get_idf(self, term: str) -> float:
+        token = _tokenize_term(term)
+        total_doc_count = len(self.docmap)
+        term_match_doc_count = self._doc_freq(token)
+        return math.log((total_doc_count + 1) / (term_match_doc_count + 1))
+
+    def get_tf_idf(self, doc_id: int, term: str) -> float:
+        return self.get_tf(doc_id, term) * self.get_idf(term)
+
+    def get_bm25_idf(self, term: str) -> float:
+        token = _tokenize_term(term)
+        total_doc_count = len(self.docmap)
+        term_match_doc_count = self._doc_freq(token)
+        return math.log((total_doc_count - term_match_doc_count + 0.5) / (term_match_doc_count + 0.5) + 1)
+
+    def __get_avg_doc_length(self) -> float:
+        if len(self.doc_lengths) == 0:
+            return 0.0
+        return sum(self.doc_lengths.values()) / len(self.doc_lengths)
+
+    def get_bm25_tf(self, doc_id: int, term: str, k1: float = BM25_K1, b: float = BM25_B) -> float:
+        tf = self.get_tf(doc_id, term)
+        if self.__get_avg_doc_length() > 0:
+            length_norm = 1 - b + b * (self.doc_lengths.get(doc_id, 0) / self.__get_avg_doc_length())
+        else:
+            length_norm = 1
+        return (tf * (k1 + 1)) / (tf + k1 * length_norm)
+
+    def bm25(self, doc_id: int, term: str) -> float:
+        return self.get_bm25_tf(doc_id, term) * self.get_bm25_idf(term)
+
+    def bm25_search(self, query: str, limit: int = 5) -> dict[int, float]:
+        query_tokens = _tokens(query)
+        scores: dict[int, float] = defaultdict(float)
+        for token in query_tokens:
+            index = self.index.get(token, set())
+            for doc_id in index:
+                scores[doc_id] += self.bm25(doc_id, token)
+        return dict(sorted(scores.items(), key=lambda item: item[1], reverse=True)[:5])
+
+
+
+def build_command() -> InvertedIndex:
+    ii = InvertedIndex()
+    ii.build()
+    ii.save()
+    return ii
+
+import json
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+
+def load_movies() -> list[dict]:
+    with open(PROJECT_ROOT / 'data' / 'movies.json', 'r') as f:
+        return json.load(f)['movies']
+
+def load_stopwords() -> list[str]:
+    with open(PROJECT_ROOT / 'data' / 'stopwords.txt', 'r') as f:
+        return f.read().splitlines()

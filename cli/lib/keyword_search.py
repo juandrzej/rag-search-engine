@@ -1,7 +1,7 @@
 import string
 import pickle
 import math
-from collections import Counter
+from collections import Counter, defaultdict
 from nltk.stem import PorterStemmer
 from lib.search_utils import load_movies, load_stopwords, PROJECT_ROOT
 
@@ -134,6 +134,18 @@ class InvertedIndex:
         else:
             length_norm = 1
         return (tf * (k1 + 1)) / (tf + k1 * length_norm)
+
+    def bm25(self, doc_id: int, term: str) -> float:
+        return self.get_bm25_tf(doc_id, term) * self.get_bm25_idf(term)
+
+    def bm25_search(self, query: str, limit: int = 5) -> list[tuple[int, float]]:
+        query_tokens = _tokens(query)
+        scores: dict[int, float] = defaultdict(float)
+        for token in query_tokens:
+            index = self.index.get(token, set())
+            for doc_id in index:
+                scores[doc_id] += self.bm25(doc_id, token)
+        return sorted(scores.items(), key=lambda item: item[1], reverse=True)[:limit]
 
 
 
