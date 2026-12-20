@@ -1,7 +1,7 @@
 import argparse
 
 from lib.semantic_search import embed_query_text, embed_text, verify_embeddings, verify_model, semantic_search
-from lib.chunk_semantic_search import chunk_text, embed_chunks, semantic_chunk_text
+from lib.chunk_semantic_search import chunk_text, chunked_semantic_search, embed_chunks, semantic_chunk_text
 
 
 def main() -> None:
@@ -33,6 +33,10 @@ def main() -> None:
 
     subparsers.add_parser('embed-chunks', help='Create chunk embeddings.')
 
+    search_chunked_parser = subparsers.add_parser('search-chunked', help='Search movies using chunked semantic search.')
+    search_chunked_parser.add_argument('query', type=str, help='Search query')
+    search_chunked_parser.add_argument('--limit', type=int, default=5, help='Max results')
+
     args = parser.parse_args()
 
 
@@ -60,6 +64,9 @@ def main() -> None:
         case 'embed-chunks':
             embeds = embed_chunks()
             print(f"Generated {len(embeds)} chunked embeddings")
+
+        case 'search-chunked':
+            chunked_semantic_search(args.query, args.limit)
 
         case 'verify':
             verify_model()
