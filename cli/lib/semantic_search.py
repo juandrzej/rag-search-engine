@@ -20,7 +20,7 @@ class SemanticSearch:
         self.embeddings = None
         self.embeddings_path = CACHE_DIR / 'movie_embeddings.npy'
         self.documents = None
-        self.document_map = {}
+        self.document_map = None
 
     def generate_embedding(self, text: str) -> np.ndarray:
         if not text.strip():
@@ -29,6 +29,7 @@ class SemanticSearch:
 
     def build_embeddings(self, documents: list[dict]) -> np.ndarray:
         self.documents = documents
+        self.document_map = {}
         movies = []
         for doc in documents:
             self.document_map[doc['id']] = doc
@@ -44,6 +45,7 @@ class SemanticSearch:
 
             if len(self.embeddings) == len(documents):
                 self.documents = documents
+                self.document_map = {}
                 for doc in documents:
                     self.document_map[doc['id']] = doc
                 return self.embeddings

@@ -1,6 +1,7 @@
 import argparse
 
 from lib.semantic_search import embed_query_text, embed_text, verify_embeddings, verify_model, semantic_search
+from lib.chunk_semantic_search import chunk_text, embed_chunks, semantic_chunk_text
 
 
 def main() -> None:
@@ -20,6 +21,18 @@ def main() -> None:
     search_parser.add_argument('query', type=str, help='Search query')
     search_parser.add_argument('--limit', type=int, default=5, help='Max results')
 
+    chunk_parser = subparsers.add_parser('chunk', help='Chunk given text into smaller pieces.')
+    chunk_parser.add_argument('text', type=str, help='Text to chunk.')
+    chunk_parser.add_argument('--chunk-size', type=int, default=200, help='Chunk size in words.')
+    chunk_parser.add_argument('--overlap', type=int, default=40, help='Chunk overlap size in words.')
+
+    semantic_chunk_parser = subparsers.add_parser('semantic-chunk', help='Chunk semantically given text into smaller pieces.')
+    semantic_chunk_parser.add_argument('text', type=str, help='Text to chunk.')
+    semantic_chunk_parser.add_argument('--max-chunk-size', type=int, default=4, help='Max chunk size in sentences.')
+    semantic_chunk_parser.add_argument('--overlap', type=int, default=0, help='Chunk overlap size in sentences.')
+
+    subparsers.add_parser('embed-chunks', help='Create chunk embeddings.')
+
     args = parser.parse_args()
 
 
@@ -31,6 +44,22 @@ def main() -> None:
 
         case 'search':
             semantic_search(args.query, args.limit)
+
+        case 'chunk':
+            chunks = chunk_text(args.text, args.chunk_size, args.overlap)
+            print(f'Chunking {len(args.text)} characters')
+            for i, chunk in enumerate(chunks, 1):
+                print(f'{i}. {chunk}')
+
+        case 'semantic-chunk':
+            chunks = semantic_chunk_text(args.text, args.max_chunk_size, args.overlap)
+            print(f'Semantically chunking {len(args.text)} characters')
+            for i, chunk in enumerate(chunks, 1):
+                print(f'{i}. {chunk}')
+
+        case 'embed-chunks':
+            embeds = embed_chunks()
+            print(f"Generated {len(embeds)} chunked embeddings")
 
         case 'verify':
             verify_model()
