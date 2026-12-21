@@ -1,5 +1,6 @@
 import argparse
-from lib.keyword_search import InvertedIndex, build_command, BM25_K1, BM25_B
+from lib.keyword_search import InvertedIndex, build_command
+from lib.search_utils import BM25_B, BM25_K1
 
 def _load_index() -> InvertedIndex | None:
     ii = InvertedIndex()
@@ -45,46 +46,42 @@ def main() -> None:
 
     args = parser.parse_args()
 
+    if args.command not in (None, 'build'):
+        if (ii := _load_index()) is None: return
+
     match args.command:
         case 'search':
-            if (ii := _load_index()) is None: return
-
             print(f'Searching for: {args.query}')
             movies_list: list[dict] = ii.search(args.query)
             for i, movie in enumerate(movies_list, 1):
                 print(f'{i}. {movie["title"]} ; {movie["id"]}')
 
         case 'tf':
-            if (ii := _load_index()) is None: return
             print(ii.get_tf(args.doc_id, args.term))
 
         case 'idf':
-            if (ii := _load_index()) is None: return
             idf = ii.get_idf(args.term)
             print(f"Inverse document frequency of '{args.term}': {idf:.2f}")
 
         case 'tfidf':
-            if (ii := _load_index()) is None: return
             tf_idf = ii.get_tf_idf(args.doc_id, args.term)
             print(f"TF-IDF score of '{args.term}' in document '{args.doc_id}': {tf_idf:.2f}")
 
         case 'bm25idf':
-            if (ii := _load_index()) is None: return
             bm25idf = ii.get_bm25_idf(args.term)
             print(f"BM25 IDF score of '{args.term}': {bm25idf:.2f}")
 
         case 'bm25tf':
-            if (ii := _load_index()) is None: return
             bm25tf = ii.get_bm25_tf(args.doc_id, args.term, k1=args.k1, b=args.b)
             print(f"BM25 TF score of '{args.term}' in document '{args.doc_id}': {bm25tf:.2f}")
 
         case 'bm25search':
-            if (ii := _load_index()) is None: return
-
             print(f'Searching for: {args.query}')
             movies_scores: list[tuple[int, float]] = ii.bm25_search(args.query, args.limit)
             for i, (doc_id, score) in enumerate(movies_scores, 1):
                 print(f'{i}. ({doc_id}) {ii.docmap[doc_id]["title"]} - Score: {score:.2f}')
+
+
         case 'build':
             build_command()
         case _:

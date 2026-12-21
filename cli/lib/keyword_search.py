@@ -3,7 +3,7 @@ import pickle
 import math
 from collections import Counter, defaultdict
 from nltk.stem import PorterStemmer
-from lib.search_utils import load_movies, load_stopwords, PROJECT_ROOT
+from lib.search_utils import load_movies, load_stopwords, CACHE_DIR, BM25_B, BM25_K1
 
 _PUNCT_TABLE = str.maketrans('', '', string.punctuation)
 
@@ -23,9 +23,6 @@ def _tokenize_term(term: str) -> str:
         raise ValueError(f"Expected a single token, got {len(tokens)}: {tokens}")
     return tokens[0]
 
-BM25_K1 = 1.5
-BM25_B = 0.75
-CACHE_DIR = PROJECT_ROOT / 'cache'
 CACHE_FILES = {
     "index.pkl": "index",
     "docmap.pkl": "docmap",
@@ -33,25 +30,16 @@ CACHE_FILES = {
     "doc_lengths.pkl": "doc_lengths",
 }
 
-
-# def keyword_search(query: str, limit: int = 5) -> list[dict]:
-#     movies: list[dict] = load_movies()
-#     matches: list[dict] = []
-#     query_tokens = _tokens(query)
-#
-#     for movie in movies:
-#         if any(q in t for q in query_tokens for t in _tokens(movie['title'])):
-#             matches.append(movie)
-#             if len(matches) >= limit:
-#                 break
-#     return matches
-
 class InvertedIndex:
     def __init__(self) -> None:
         self.index: dict[str, set[int]] = {}
         self.docmap: dict[int, dict] = {}
         self.term_frequencies: dict[int, Counter] = {}
         self.doc_lengths: dict = {}
+        self.index_path = CACHE_DIR / 'index.pkl'
+        self.docmap_path = CACHE_DIR / 'docmap.pkl'
+        self.term_frequencies_path = CACHE_DIR / 'term_frequencies.pkl'
+        self.doc_lengths_path = CACHE_DIR / 'doc_lengths.pkl'
 
     def __add_document(self, doc_id: int, text: str) -> None:
         tokens = _tokens(text)

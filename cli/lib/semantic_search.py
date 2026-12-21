@@ -1,8 +1,6 @@
 import numpy as np
 from sentence_transformers import SentenceTransformer
-from lib.search_utils import PROJECT_ROOT, load_movies
-
-CACHE_DIR = PROJECT_ROOT / 'cache'
+from lib.search_utils import CACHE_DIR, load_movies
 
 def cosine_similarity(vec1: np.ndarray, vec2: np.ndarray) -> float:
     dot_product = np.dot(vec1, vec2)

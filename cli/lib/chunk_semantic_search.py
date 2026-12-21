@@ -2,9 +2,7 @@ import re
 import json
 import numpy as np
 from lib.semantic_search import SemanticSearch, cosine_similarity
-from lib.search_utils import PROJECT_ROOT, load_movies
-
-CACHE_DIR = PROJECT_ROOT / 'cache'
+from lib.search_utils import CACHE_DIR, load_movies
 
 def chunk_text(text: str, size: int, overlap: int) -> list[str]:
     if size <= 0:
