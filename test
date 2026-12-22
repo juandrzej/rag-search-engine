@@ -5009,3 +5009,2398 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+import os
+import argparse
+from dotenv import load_dotenv
+from openai import OpenAI
+from openai.types.chat import ChatCompletionMessageParam
+
+from lib.search_utils import load_movies
+from lib.hybrid_search import HybridSearch, normalize
+
+load_dotenv()
+api_key = os.environ.get('OPENROUTER_API_KEY')
+if not api_key:
+    raise RuntimeError('OPENROUTER_API_KEY environment variable not set')
+
+def ask_ai(query: str):
+    client = OpenAI(
+        base_url='https://openrouter.ai/api/v1',
+        api_key=api_key,
+    )
+    content = f"""Fix any spelling errors in the user-provided movie search query below.
+    Correct only clear, high-confidence typos. Do not rewrite, add, remove, or reorder words.
+    Preserve punctuation and capitalization unless a change is required for a typo fix.
+    If there are no spelling errors, or if you're unsure, output the original query unchanged.
+    Output only the final query text, nothing else.
+    User query: "{query}"
+    """
+
+    messages: list[ChatCompletionMessageParam] = [
+        {
+            "role": "user",
+            "content": content,
+        }
+    ]
+    response = client.chat.completions.create(model='openrouter/free', messages=messages)
+    return response.choices[0].message.content
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description='Hybrid Search CLI')
+    subparsers = parser.add_subparsers(dest='command', help='Available commands')
+
+    normalize_parser = subparsers.add_parser('normalize', help='Normalize given values.')
+    normalize_parser.add_argument('scores', type=float, help='Scores to be normalized', nargs='*')
+
+    weighted_parser = subparsers.add_parser('weighted-search', help='Search movies using keyword and semantic weighted search.')
+    weighted_parser.add_argument('query', type=str, help='Search query')
+    weighted_parser.add_argument('--alpha', type=float, default=0.5, help='Alpha (weighting between keyword and semantic.)')
+    weighted_parser.add_argument('--limit', type=int, default=5, help='Max results')
+
+    rrf_parser = subparsers.add_parser('rrf-search', help='Search movies using keyword and semantic rrf search.')
+    rrf_parser.add_argument('query', type=str, help='Search query')
+    rrf_parser.add_argument('-k', type=int, default=60, help='K (importance of top vs bot results)')
+    rrf_parser.add_argument('--limit', type=int, default=5, help='Max results')
+    rrf_parser.add_argument('--enhance', type=str, choices=['spell'], help='Query enhancement method')
+
+    args = parser.parse_args()
+
+    if args.command in ['weighted-search', 'rrf-search']:
+        hs = HybridSearch(load_movies())
+
+
+    match args.command:
+        case 'normalize':
+            scores = normalize(args.scores)
+            for score in scores:
+                print(f'* {score:.4f}')
+
+        case 'weighted-search':
+            results = hs.weighted_search(args.query, args.alpha, args.limit)
+            for i, res in enumerate(results.values(), 1):
+                print(f'{i}. {res["title"]}')
+                print(f'    Hybrid Score: {res["hybrid_score"]:.3f}')
+                print(f'    BM25: {res["kw_score"]:.3f}, Semantic: {res["sm_score"]:.3f}')
+                print(f'    {res["document"]}...')
+
+        case 'rrf-search':
+            query = args.query
+            if args.enhance == 'spell':
+                query = ask_ai(args.query)
+                print(f'Enhanced query ({args.enhance}): "{args.query}" -> "{query}"\n')
+            results = hs.rrf_search(query, args.k, args.limit)
+            for i, res in enumerate(results.values(), 1):
+                print(f'{i}. {res["title"]}')
+                print(f'    RRF Score: {res["rrf_score"]:.3f}')
+                print(f'    BM25 Rank: {res.get("kw_score", None)}, Semantic Rank: {res.get("sm_score", None)}')
+                print(f'    {res["document"]}...')
+
+        case _:
+            parser.print_help()
+
+
+if __name__ == "__main__":
+    main()
+import argparse
+from lib.keyword_search import InvertedIndex, build_command
+from lib.search_utils import BM25_B, BM25_K1
+
+def _load_index() -> InvertedIndex | None:
+    ii = InvertedIndex()
+    try:
+        ii.load()
+    except FileNotFoundError:
+        print('Cached files not found. Run "build" first.')
+        return None
+    return ii
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description='Keyword Search CLI')
+    subparsers = parser.add_subparsers(dest='command', help='Available commands')
+
+    search_parser = subparsers.add_parser('search', help='Search movies using keywords')
+    search_parser.add_argument('query', type=str, help='Search query')
+
+    tf_parser = subparsers.add_parser('tf', help='Search terms frequency')
+    tf_parser.add_argument('doc_id', type=int, help='TF doc_id')
+    tf_parser.add_argument('term', type=str, help='TF term')
+
+    idf_parser = subparsers.add_parser('idf', help='Search terms IDF')
+    idf_parser.add_argument('term', type=str, help='IDF term')
+
+    tfidf_parser = subparsers.add_parser('tfidf', help='Search terms TF-IDF')
+    tfidf_parser.add_argument('doc_id', type=int, help='TF-IDF doc_id')
+    tfidf_parser.add_argument('term', type=str, help='TF-IDF term')
+
+    bm25_idf_parser = subparsers.add_parser('bm25idf', help='Get BM25 IDF score for a given term')
+    bm25_idf_parser.add_argument('term', type=str, help='Term to get BM25 IDF score for')
+
+    bm25_tf_parser = subparsers.add_parser('bm25tf', help='Get BM25 TF score for a given document ID and term')
+    bm25_tf_parser.add_argument('doc_id', type=int, help='Document ID')
+    bm25_tf_parser.add_argument('term', type=str, help='Term to get BM25 TF score for')
+    bm25_tf_parser.add_argument('k1', type=float, nargs='?', default=BM25_K1, help='Tunable BM25 K1 parameter')
+    bm25_tf_parser.add_argument('b', type=float, nargs='?', default=BM25_B, help='Tunable BM25 b parameter')
+
+    bm25search_parser = subparsers.add_parser('bm25search', help='Search movies using full BM25 scoring')
+    bm25search_parser.add_argument('query', type=str, help='Search query')
+    bm25search_parser.add_argument('--limit', type=int, default=5, help='Max results')
+
+    subparsers.add_parser('build', help='Build the inverted index and save it to disk.')
+
+    args = parser.parse_args()
+
+    if args.command not in (None, 'build'):
+        if (ii := _load_index()) is None: return
+
+    match args.command:
+        case 'search':
+            print(f'Searching for: {args.query}')
+            movies_list: list[dict] = ii.search(args.query)
+            for i, movie in enumerate(movies_list, 1):
+                print(f'{i}. {movie["title"]} ; {movie["id"]}')
+
+        case 'tf':
+            print(ii.get_tf(args.doc_id, args.term))
+
+        case 'idf':
+            idf = ii.get_idf(args.term)
+            print(f"Inverse document frequency of '{args.term}': {idf:.2f}")
+
+        case 'tfidf':
+            tf_idf = ii.get_tf_idf(args.doc_id, args.term)
+            print(f"TF-IDF score of '{args.term}' in document '{args.doc_id}': {tf_idf:.2f}")
+
+        case 'bm25idf':
+            bm25idf = ii.get_bm25_idf(args.term)
+            print(f"BM25 IDF score of '{args.term}': {bm25idf:.2f}")
+
+        case 'bm25tf':
+            bm25tf = ii.get_bm25_tf(args.doc_id, args.term, k1=args.k1, b=args.b)
+            print(f"BM25 TF score of '{args.term}' in document '{args.doc_id}': {bm25tf:.2f}")
+
+        case 'bm25search':
+            print(f'Searching for: {args.query}')
+            movies_scores: list[tuple[int, float]] = ii.bm25_search(args.query, args.limit)
+            for i, (doc_id, score) in enumerate(movies_scores, 1):
+                print(f'{i}. ({doc_id}) {ii.docmap[doc_id]["title"]} - Score: {score:.2f}')
+
+
+        case 'build':
+            build_command()
+        case _:
+            parser.print_help()
+
+
+if __name__ == '__main__':
+    main()
+import re
+import json
+import numpy as np
+from lib.semantic_search import SemanticSearch, cosine_similarity
+from lib.search_utils import CACHE_DIR, load_movies
+
+def chunk_text(text: str, size: int, overlap: int) -> list[str]:
+    if size <= 0:
+        raise ValueError('Chunk size must be positive.')
+    if not 0 <= overlap < size:
+        raise ValueError('Overlap must be >= 0 and less than chunk size.')
+
+    words = text.split()
+
+    return [
+        ' '.join(words[start:start + size])
+        for start in range(0, max(len(words) - overlap, 1), size - overlap)
+    ]
+
+def semantic_chunk_text(text: str, max_size: int, overlap: int) -> list[str]:
+    text = text.strip()
+    if not text:
+        return []
+
+    if max_size <= 0:
+        raise ValueError('Chunk max size must be positive.')
+    if not 0 <= overlap < max_size:
+        raise ValueError('Overlap must be >= 0 and less than chunk size.')
+
+    sentences = re.split(r'(?<=[.!?])\s+', text)
+
+    return [
+        ' '.join(sentences[start:start + max_size])
+        for start in range(0, max(len(sentences) - overlap, 1), max_size - overlap)
+    ]
+
+class ChunkedSemanticSearch(SemanticSearch):
+    def __init__(self, model_name: str = 'all-MiniLM-L6-v2') -> None:
+        super().__init__(model_name)
+        self.chunk_embeddings = None
+        self.chunk_metadata = None
+        self.chunk_embeddings_path = CACHE_DIR / 'chunk_embeddings.npy'
+        self.chunk_metadata_path = CACHE_DIR / 'chunk_metadata.json'
+
+    def build_chunk_embeddings(self, documents: list[dict]) -> np.ndarray:
+        self.documents = documents
+        self.document_map = {}
+        self.chunk_metadata = []
+        chunks: list[str] = []
+        for i, doc in enumerate(documents):
+            self.document_map[doc['id']] = doc
+            if not doc['description']:
+                continue
+
+            current_chunks = semantic_chunk_text(doc['description'], 4, 1)
+            chunks.extend(current_chunks)
+            self.chunk_metadata.extend(
+                [
+                    {
+                        'movie_idx': i,
+                        'chunk_idx': j,
+                        'total_chunks': len(current_chunks)
+                    }
+                    for j in range(len(current_chunks))
+                ]
+            )
+
+        self.chunk_embeddings = self.model.encode(chunks, show_progress_bar=True)
+
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        np.save(self.chunk_embeddings_path, self.chunk_embeddings)
+        with open(self.chunk_metadata_path, 'w') as f:
+            json.dump({'chunks': self.chunk_metadata, 'total_chunks': len(chunks)}, f, indent=2)
+
+        return self.chunk_embeddings
+
+    def load_or_create_chunk_embeddings(self, documents: list[dict]) -> np.ndarray:
+        if self.chunk_embeddings_path.exists() and self.chunk_metadata_path.exists():
+            self.chunk_embeddings = np.load(self.chunk_embeddings_path)
+            with open(self.chunk_metadata_path, 'r') as f:
+                self.chunk_metadata = json.load(f)['chunks']
+
+            self.documents = documents
+            self.document_map = {}
+            for doc in documents:
+                self.document_map[doc['id']] = doc
+            return self.chunk_embeddings
+
+        return self.build_chunk_embeddings(documents)
+
+    def search_chunks(self, query: str, limit: int = 10):
+        if self.chunk_embeddings is None or self.documents is None:
+            raise ValueError('No chunk embeddings loaded. Call `load_or_create_chunk_embeddings` first.')
+
+        query_embedding = self.generate_embedding(query)
+
+        scores = [
+            {
+                'chunk_idx': meta['chunk_idx'],
+                'movie_idx': meta['movie_idx'],
+                'score': cosine_similarity(query_embedding, emb)
+            }
+            for emb, meta in zip(self.chunk_embeddings, self.chunk_metadata)
+        ]
+
+        best_chunks = {}
+        for score in scores:
+            current_id = score['movie_idx']
+            current_score = score['score']
+            if (current_id not in best_chunks) or (current_score > best_chunks[current_id]):
+                best_chunks[current_id] = current_score
+        best_chunks = dict(sorted(best_chunks.items(), key=lambda item: item[1], reverse=True)[:limit])
+
+        return [
+                {
+                'id': self.documents[id]['id'],
+                'title': self.documents[id]['title'],
+                'document': self.documents[id]['description'][:100],
+                'score': round(score, 3),
+            }
+            for id, score in best_chunks.items()
+        ]
+
+def embed_chunks():
+    css = ChunkedSemanticSearch()
+    movies =  load_movies()
+    embeds = css.load_or_create_chunk_embeddings(movies)
+    return embeds
+
+def chunked_semantic_search(query: str, limit: int) -> None:
+    css = ChunkedSemanticSearch()
+    movies = load_movies()
+    css.load_or_create_chunk_embeddings(movies)
+    results = css.search_chunks(query, limit)
+
+    for i, res in enumerate(results, 1):
+        title = res['title']
+        score = res['score']
+        document = res['document']
+
+        print(f"\n{i}. {title} (score: {score:.4f})")
+        print(f"   {document}...")
+from lib.keyword_search import InvertedIndex
+from lib.chunk_semantic_search import ChunkedSemanticSearch
+
+class HybridSearch:
+    def __init__(self, documents: list[dict]) -> None:
+        self.documents = documents
+        self.semantic_search = ChunkedSemanticSearch()
+        self.semantic_search.load_or_create_chunk_embeddings(documents)
+
+        self.idx = InvertedIndex()
+        if not self.idx.index_path.exists():
+            self.idx.build()
+            self.idx.save()
+        self.idx.load()
+
+    def _bm25_search(self, query: str, limit: int) -> list[tuple[int, float]]:
+        return self.idx.bm25_search(query, limit)
+
+    def weighted_search(self, query: str, alpha: float, limit: int = 5) -> dict:
+        # keyword scores is a list of tuple: doc_id, score
+        kw_scores = self._bm25_search(query, limit*500)
+        kw_normalized_scores = normalize([s[1] for s in kw_scores])
+        results = {
+                s[0]: {
+                    'kw_score': n
+                }
+            for s, n in zip(kw_scores, kw_normalized_scores)
+        }
+
+        # semantic scores is a list of dicts: id, title document, score
+        sm_scores = self.semantic_search.search_chunks(query, limit*500)
+        sm_normalized_scores = normalize([s['score'] for s in sm_scores])
+        for sm_score, sm_n_score in zip(sm_scores, sm_normalized_scores):
+            if sm_score['id'] not in results:
+                results[sm_score['id']] = {}
+            results[sm_score['id']]['title'] = sm_score['title']
+            results[sm_score['id']]['document'] = sm_score['document']
+            results[sm_score['id']]['sm_score'] = sm_n_score
+
+        for res in results:
+            current_res = results[res]
+            current_res['hybrid_score'] = hybrid_score(current_res.get('kw_score', 0), current_res.get('sm_score', 0), alpha)
+
+        return dict(sorted(results.items(), key=lambda item: item[1]['hybrid_score'], reverse=True)[:limit])
+
+
+
+    def rrf_search(self, query: str, k: int, limit: int = 10) -> dict:
+        # keyword scores is a list of tuple: doc_id, score
+        kw_scores = self._bm25_search(query, limit*500)
+        # semantic scores is a list of dicts: id, title document, score
+        sm_scores = self.semantic_search.search_chunks(query, limit*500)
+
+        results = {
+            kw[0] : {'kw_score': i}
+            for i, kw in enumerate(kw_scores, 1)
+        }
+        for i, sm in enumerate(sm_scores, 1):
+            id = sm['id']
+            if id not in results:
+                results[id] = {}
+            results[id]['title'] = sm['title']
+            results[id]['document'] = sm['document']
+            results[id]['sm_score'] = i
+
+        for res in results:
+            current_res = results[res]
+            current_res['rrf_score'] = rrf_score(current_res.get('kw_score', 10000), k) + rrf_score(current_res.get('sm_score', 10000), k)
+
+        return dict(sorted(results.items(), key=lambda item: item[1]['rrf_score'], reverse=True)[:limit])
+
+def normalize(scores: list) -> list:
+    if not scores:
+        return []
+
+    min_score, max_score = min(scores), max(scores)
+    if min_score == max_score:
+        return [1.0] * len(scores)
+
+    return [(score - min_score) / (max_score - min_score) for score in scores]
+
+def hybrid_score(bm25_score: float, semantic_score: float, alpha: float = 0.5) -> float:
+    return alpha * bm25_score + (1 - alpha) * semantic_score
+
+def rrf_score(rank: int, k: int = 60) -> float:
+    return 1 / (k + rank)
+import string
+import pickle
+import math
+from collections import Counter, defaultdict
+from nltk.stem import PorterStemmer
+from lib.search_utils import load_movies, load_stopwords, CACHE_DIR, BM25_B, BM25_K1
+
+_PUNCT_TABLE = str.maketrans('', '', string.punctuation)
+
+def _clean(text: str) -> str:
+    return text.lower().translate(_PUNCT_TABLE)
+
+_STOPWORDS = {_clean(sw) for sw in load_stopwords()}
+_STEMMER = PorterStemmer()
+
+def _tokens(text: str) -> list[str]:
+    clean_tokens = [t for t in _clean(text).split() if t not in _STOPWORDS]
+    return [_STEMMER.stem(t) for t in clean_tokens]
+
+def _tokenize_term(term: str) -> str:
+    tokens = _tokens(term)
+    if len(tokens) != 1:
+        raise ValueError(f"Expected a single token, got {len(tokens)}: {tokens}")
+    return tokens[0]
+
+CACHE_FILES = {
+    "index.pkl": "index",
+    "docmap.pkl": "docmap",
+    "term_frequencies.pkl": "term_frequencies",
+    "doc_lengths.pkl": "doc_lengths",
+}
+
+class InvertedIndex:
+    def __init__(self) -> None:
+        self.index: dict[str, set[int]] = {}
+        self.docmap: dict[int, dict] = {}
+        self.term_frequencies: dict[int, Counter] = {}
+        self.doc_lengths: dict = {}
+        self.index_path = CACHE_DIR / 'index.pkl'
+        self.docmap_path = CACHE_DIR / 'docmap.pkl'
+        self.term_frequencies_path = CACHE_DIR / 'term_frequencies.pkl'
+        self.doc_lengths_path = CACHE_DIR / 'doc_lengths.pkl'
+
+    def __add_document(self, doc_id: int, text: str) -> None:
+        tokens = _tokens(text)
+        for token in tokens:
+            self.index.setdefault(token, set()).add(doc_id)
+        self.term_frequencies.setdefault(doc_id, Counter()).update(tokens)
+        self.doc_lengths[doc_id] = len(tokens)
+
+    def get_documents(self, term: str) -> list[int]:
+        return sorted(self.index.get(term, set()))
+
+    def build(self) -> None:
+        movies: list[dict] = load_movies()
+        for movie in movies:
+            self.__add_document(movie['id'], f'{movie["title"]} {movie["description"]}')
+            self.docmap[movie['id']] = movie
+
+    def save(self) -> None:
+        # First make sure cache dir exists
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+        for filename, attr in CACHE_FILES.items():
+            with open(CACHE_DIR / filename, 'wb') as f:
+                pickle.dump(getattr(self, attr), f)
+
+    def load(self) -> None:
+        for filename, attr in CACHE_FILES.items():
+            with open(CACHE_DIR / filename, 'rb') as f:
+                setattr(self, attr, pickle.load(f))
+
+
+    def search(self, query: str, limit: int = 5) -> list[dict]:
+        if limit <= 0:
+            return []
+        matches: list[dict] = []
+        seen: set[int] = set()
+
+        for token in _tokens(query):
+            for doc_id in self.get_documents(token):
+                if doc_id in seen:
+                    continue
+
+                seen.add(doc_id)
+                matches.append(self.docmap[doc_id])
+                if len(matches) >= limit:
+                    return matches
+        return matches
+
+    def _doc_freq(self, token: str) -> int:
+        return len(self.index.get(token, set()))
+
+    def get_tf(self, doc_id: int, term: str) -> int:
+        token = _tokenize_term(term)
+        return self.term_frequencies.get(doc_id, Counter())[token]
+
+    def get_idf(self, term: str) -> float:
+        token = _tokenize_term(term)
+        total_doc_count = len(self.docmap)
+        term_match_doc_count = self._doc_freq(token)
+        return math.log((total_doc_count + 1) / (term_match_doc_count + 1))
+
+    def get_tf_idf(self, doc_id: int, term: str) -> float:
+        return self.get_tf(doc_id, term) * self.get_idf(term)
+
+    def get_bm25_idf(self, term: str) -> float:
+        token = _tokenize_term(term)
+        total_doc_count = len(self.docmap)
+        term_match_doc_count = self._doc_freq(token)
+        return math.log((total_doc_count - term_match_doc_count + 0.5) / (term_match_doc_count + 0.5) + 1)
+
+    def __get_avg_doc_length(self) -> float:
+        if len(self.doc_lengths) == 0:
+            return 0.0
+        return sum(self.doc_lengths.values()) / len(self.doc_lengths)
+
+    def get_bm25_tf(self, doc_id: int, term: str, k1: float = BM25_K1, b: float = BM25_B) -> float:
+        tf = self.get_tf(doc_id, term)
+        if self.__get_avg_doc_length() > 0:
+            length_norm = 1 - b + b * (self.doc_lengths.get(doc_id, 0) / self.__get_avg_doc_length())
+        else:
+            length_norm = 1
+        return (tf * (k1 + 1)) / (tf + k1 * length_norm)
+
+    def bm25(self, doc_id: int, term: str) -> float:
+        return self.get_bm25_tf(doc_id, term) * self.get_bm25_idf(term)
+
+    def bm25_search(self, query: str, limit: int = 5) -> list[tuple[int, float]]:
+        query_tokens = _tokens(query)
+        scores: dict[int, float] = defaultdict(float)
+        for token in query_tokens:
+            index = self.index.get(token, set())
+            for doc_id in index:
+                scores[doc_id] += self.bm25(doc_id, token)
+        return sorted(scores.items(), key=lambda item: item[1], reverse=True)[:limit]
+
+
+
+def build_command() -> InvertedIndex:
+    ii = InvertedIndex()
+    ii.build()
+    ii.save()
+    return ii
+
+import json
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+CACHE_DIR = PROJECT_ROOT / 'cache'
+BM25_K1 = 1.5
+BM25_B = 0.75
+
+def load_movies() -> list[dict]:
+    with open(PROJECT_ROOT / 'data' / 'movies.json', 'r') as f:
+        return json.load(f)['movies']
+
+def load_stopwords() -> list[str]:
+    with open(PROJECT_ROOT / 'data' / 'stopwords.txt', 'r') as f:
+        return f.read().splitlines()
+import numpy as np
+from sentence_transformers import SentenceTransformer
+from lib.search_utils import CACHE_DIR, load_movies
+
+def cosine_similarity(vec1: np.ndarray, vec2: np.ndarray) -> float:
+    dot_product = np.dot(vec1, vec2)
+    norm1 = np.linalg.norm(vec1)
+    norm2 = np.linalg.norm(vec2)
+
+    if norm1 == 0 or norm2 == 0:
+        return 0.0
+
+    return dot_product / (norm1 * norm2)
+
+class SemanticSearch:
+    def __init__(self, model_name: str = 'all-MiniLM-L6-v2') -> None:
+        self.model = SentenceTransformer(model_name)
+        self.embeddings = None
+        self.embeddings_path = CACHE_DIR / 'movie_embeddings.npy'
+        self.documents = None
+        self.document_map = None
+
+    def generate_embedding(self, text: str) -> np.ndarray:
+        if not text.strip():
+            raise ValueError('Text must not be empty or whitespace.')
+        return self.model.encode([text])[0]
+
+    def build_embeddings(self, documents: list[dict]) -> np.ndarray:
+        self.documents = documents
+        self.document_map = {}
+        movies = []
+        for doc in documents:
+            self.document_map[doc['id']] = doc
+            movies.append(f'{doc["title"]}: {doc["description"]}')
+        self.embeddings = self.model.encode(movies, show_progress_bar=True)
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        np.save(self.embeddings_path, self.embeddings)
+        return self.embeddings
+
+    def load_or_create_embeddings(self, documents: list[dict]) -> np.ndarray:
+        if self.embeddings_path.exists():
+            self.embeddings = np.load(self.embeddings_path)
+
+            if len(self.embeddings) == len(documents):
+                self.documents = documents
+                self.document_map = {}
+                for doc in documents:
+                    self.document_map[doc['id']] = doc
+                return self.embeddings
+
+        return self.build_embeddings(documents)
+
+    def search(self, query: str, limit: int) -> list[dict]:
+        if self.embeddings is None or self.documents is None:
+            raise ValueError('No embeddings loaded. Call `load_or_create_embeddings` first.')
+
+        query_embedding = self.generate_embedding(query)
+        scores = [
+            (cosine_similarity(query_embedding, emb), doc)
+            for emb, doc in zip(self.embeddings, self.documents)
+        ]
+        scores.sort(key=lambda item: item[0], reverse=True)
+
+        return [
+            {'score': score, 'title': doc['title'], 'description': doc['description']}
+            for score, doc in scores[:limit]
+        ]
+
+
+def verify_model() -> None:
+    model = SemanticSearch().model
+    print(f'Model loaded: {model}')
+    print(f'Max sequence length: {model.max_seq_length}')
+
+def verify_embeddings() -> None:
+    ss = SemanticSearch()
+    movies = load_movies()
+    embeddings = ss.load_or_create_embeddings(movies)
+    documents = ss.documents
+
+    print(f"Number of docs:   {len(documents)}")
+    print(f"Embeddings shape: {embeddings.shape[0]} vectors in {embeddings.shape[1]} dimensions")
+
+def embed_text(text: str) -> None:
+    ss = SemanticSearch()
+    embedding = ss.generate_embedding(text)
+    print(f'Text: {text}')
+    print(f'First 3 dimensions: {embedding[:3]}')
+    print(f'Dimensions: {embedding.shape[0]}')
+
+def embed_query_text(query: str) -> None:
+    ss = SemanticSearch()
+    embedding = ss.generate_embedding(query)
+
+    print(f"Query: {query}")
+    print(f"First 3 dimensions: {embedding[:3]}")
+    print(f"Shape: {embedding.shape}")
+
+def semantic_search(query: str, limit: int) -> None:
+    ss = SemanticSearch()
+    movies = load_movies()
+    ss.load_or_create_embeddings(movies)
+    results = ss.search(query, limit)
+
+    for i, res in enumerate(results, 1):
+        desc = res['description']
+        desc = desc if len(desc) <= 100 else desc[:100] + '...'
+        print(f'{i}. {res["title"]} (score: {res["score"]:.4f})')
+        print(f'    {desc}\n')
+import argparse
+
+from lib.semantic_search import embed_query_text, embed_text, verify_embeddings, verify_model, semantic_search
+from lib.chunk_semantic_search import chunk_text, chunked_semantic_search, embed_chunks, semantic_chunk_text
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Semantic Search CLI")
+    subparsers = parser.add_subparsers(dest='command', help='Available commands')
+
+    text_parser = subparsers.add_parser('embed-text', help='Embed text.')
+    text_parser.add_argument('text', type=str, help='Text to be embedded.')
+
+    query_parser = subparsers.add_parser('embed-query', help='Embed text.')
+    query_parser.add_argument('query', type=str, help='Query to be embedded.')
+
+    subparsers.add_parser('verify', help='Verify model.')
+    subparsers.add_parser('verify-embeddings', help='Verify embeddings.')
+
+    search_parser = subparsers.add_parser('search', help='Search movies using semantic search.')
+    search_parser.add_argument('query', type=str, help='Search query')
+    search_parser.add_argument('--limit', type=int, default=5, help='Max results')
+
+    chunk_parser = subparsers.add_parser('chunk', help='Chunk given text into smaller pieces.')
+    chunk_parser.add_argument('text', type=str, help='Text to chunk.')
+    chunk_parser.add_argument('--chunk-size', type=int, default=200, help='Chunk size in words.')
+    chunk_parser.add_argument('--overlap', type=int, default=40, help='Chunk overlap size in words.')
+
+    semantic_chunk_parser = subparsers.add_parser('semantic-chunk', help='Chunk semantically given text into smaller pieces.')
+    semantic_chunk_parser.add_argument('text', type=str, help='Text to chunk.')
+    semantic_chunk_parser.add_argument('--max-chunk-size', type=int, default=4, help='Max chunk size in sentences.')
+    semantic_chunk_parser.add_argument('--overlap', type=int, default=0, help='Chunk overlap size in sentences.')
+
+    subparsers.add_parser('embed-chunks', help='Create chunk embeddings.')
+
+    search_chunked_parser = subparsers.add_parser('search-chunked', help='Search movies using chunked semantic search.')
+    search_chunked_parser.add_argument('query', type=str, help='Search query')
+    search_chunked_parser.add_argument('--limit', type=int, default=5, help='Max results')
+
+    args = parser.parse_args()
+
+
+    match args.command:
+        case 'embed-text':
+            embed_text(args.text)
+        case 'embed-query':
+            embed_query_text(args.query)
+
+        case 'search':
+            semantic_search(args.query, args.limit)
+
+        case 'chunk':
+            chunks = chunk_text(args.text, args.chunk_size, args.overlap)
+            print(f'Chunking {len(args.text)} characters')
+            for i, chunk in enumerate(chunks, 1):
+                print(f'{i}. {chunk}')
+
+        case 'semantic-chunk':
+            chunks = semantic_chunk_text(args.text, args.max_chunk_size, args.overlap)
+            print(f'Semantically chunking {len(args.text)} characters')
+            for i, chunk in enumerate(chunks, 1):
+                print(f'{i}. {chunk}')
+
+        case 'embed-chunks':
+            embeds = embed_chunks()
+            print(f"Generated {len(embeds)} chunked embeddings")
+
+        case 'search-chunked':
+            chunked_semantic_search(args.query, args.limit)
+
+        case 'verify':
+            verify_model()
+        case 'verify-embeddings':
+            verify_embeddings()
+        case _:
+            parser.print_help()
+            raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
+import os
+from dotenv import load_dotenv
+from openai import OpenAI
+from openai.types.chat import ChatCompletionMessageParam
+
+
+load_dotenv()
+api_key = os.environ.get("OPENROUTER_API_KEY")
+if not api_key:
+    raise RuntimeError("OPENROUTER_API_KEY environment variable not set")
+
+client = OpenAI(
+    base_url="https://openrouter.ai/api/v1",
+    api_key=api_key,
+)
+
+messages: list[ChatCompletionMessageParam] = [
+    {
+        "role": "user",
+        "content": "Why is Boot.dev such a great place to learn about RAG? Use one paragraph maximum.",
+    }
+]
+
+response = client.chat.completions.create(model='openrouter/free', messages=messages)
+print(response.choices[0].message.content)
+print(f'Prompt tokens: {response.usage.prompt_tokens}')
+print(f'Response tokens: {response.usage.completion_tokens}')
+import argparse
+
+from lib.search_utils import load_movies
+from lib.hybrid_search import HybridSearch, normalize
+from lib.query_enhancement import ask_ai
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description='Hybrid Search CLI')
+    subparsers = parser.add_subparsers(dest='command', help='Available commands')
+
+    normalize_parser = subparsers.add_parser('normalize', help='Normalize given values.')
+    normalize_parser.add_argument('scores', type=float, help='Scores to be normalized', nargs='*')
+
+    weighted_parser = subparsers.add_parser('weighted-search', help='Search movies using keyword and semantic weighted search.')
+    weighted_parser.add_argument('query', type=str, help='Search query')
+    weighted_parser.add_argument('--alpha', type=float, default=0.5, help='Alpha (weighting between keyword and semantic.)')
+    weighted_parser.add_argument('--limit', type=int, default=5, help='Max results')
+
+    rrf_parser = subparsers.add_parser('rrf-search', help='Search movies using keyword and semantic rrf search.')
+    rrf_parser.add_argument('query', type=str, help='Search query')
+    rrf_parser.add_argument('-k', type=int, default=60, help='K (importance of top vs bot results)')
+    rrf_parser.add_argument('--limit', type=int, default=5, help='Max results')
+    rrf_parser.add_argument('--enhance', type=str, choices=['spell'], help='Query enhancement method')
+
+    args = parser.parse_args()
+
+    if args.command in ['weighted-search', 'rrf-search']:
+        hs = HybridSearch(load_movies())
+
+
+    match args.command:
+        case 'normalize':
+            scores = normalize(args.scores)
+            for score in scores:
+                print(f'* {score:.4f}')
+
+        case 'weighted-search':
+            results = hs.weighted_search(args.query, args.alpha, args.limit)
+            for i, res in enumerate(results.values(), 1):
+                print(f'{i}. {res["title"]}')
+                print(f'    Hybrid Score: {res["hybrid_score"]:.3f}')
+                print(f'    BM25: {res["kw_score"]:.3f}, Semantic: {res["sm_score"]:.3f}')
+                print(f'    {res["document"]}...')
+
+        case 'rrf-search':
+            query = args.query
+            if args.enhance == 'spell':
+                query = ask_ai(args.query)
+                print(f"Enhanced query ({args.enhance}): '{args.query}' -> '{query}'\n")
+            results = hs.rrf_search(query, args.k, args.limit)
+            for i, res in enumerate(results.values(), 1):
+                print(f'{i}. {res["title"]}')
+                print(f'    RRF Score: {res["rrf_score"]:.3f}')
+                print(f'    BM25 Rank: {res.get("kw_score", None)}, Semantic Rank: {res.get("sm_score", None)}')
+                print(f'    {res["document"]}...')
+
+        case _:
+            parser.print_help()
+
+
+if __name__ == "__main__":
+    main()
+import argparse
+from lib.keyword_search import InvertedIndex, build_command
+from lib.search_utils import BM25_B, BM25_K1
+
+def _load_index() -> InvertedIndex | None:
+    ii = InvertedIndex()
+    try:
+        ii.load()
+    except FileNotFoundError:
+        print('Cached files not found. Run "build" first.')
+        return None
+    return ii
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description='Keyword Search CLI')
+    subparsers = parser.add_subparsers(dest='command', help='Available commands')
+
+    search_parser = subparsers.add_parser('search', help='Search movies using keywords')
+    search_parser.add_argument('query', type=str, help='Search query')
+
+    tf_parser = subparsers.add_parser('tf', help='Search terms frequency')
+    tf_parser.add_argument('doc_id', type=int, help='TF doc_id')
+    tf_parser.add_argument('term', type=str, help='TF term')
+
+    idf_parser = subparsers.add_parser('idf', help='Search terms IDF')
+    idf_parser.add_argument('term', type=str, help='IDF term')
+
+    tfidf_parser = subparsers.add_parser('tfidf', help='Search terms TF-IDF')
+    tfidf_parser.add_argument('doc_id', type=int, help='TF-IDF doc_id')
+    tfidf_parser.add_argument('term', type=str, help='TF-IDF term')
+
+    bm25_idf_parser = subparsers.add_parser('bm25idf', help='Get BM25 IDF score for a given term')
+    bm25_idf_parser.add_argument('term', type=str, help='Term to get BM25 IDF score for')
+
+    bm25_tf_parser = subparsers.add_parser('bm25tf', help='Get BM25 TF score for a given document ID and term')
+    bm25_tf_parser.add_argument('doc_id', type=int, help='Document ID')
+    bm25_tf_parser.add_argument('term', type=str, help='Term to get BM25 TF score for')
+    bm25_tf_parser.add_argument('k1', type=float, nargs='?', default=BM25_K1, help='Tunable BM25 K1 parameter')
+    bm25_tf_parser.add_argument('b', type=float, nargs='?', default=BM25_B, help='Tunable BM25 b parameter')
+
+    bm25search_parser = subparsers.add_parser('bm25search', help='Search movies using full BM25 scoring')
+    bm25search_parser.add_argument('query', type=str, help='Search query')
+    bm25search_parser.add_argument('--limit', type=int, default=5, help='Max results')
+
+    subparsers.add_parser('build', help='Build the inverted index and save it to disk.')
+
+    args = parser.parse_args()
+
+    if args.command not in (None, 'build'):
+        if (ii := _load_index()) is None: return
+
+    match args.command:
+        case 'search':
+            print(f'Searching for: {args.query}')
+            movies_list: list[dict] = ii.search(args.query)
+            for i, movie in enumerate(movies_list, 1):
+                print(f'{i}. {movie["title"]} ; {movie["id"]}')
+
+        case 'tf':
+            print(ii.get_tf(args.doc_id, args.term))
+
+        case 'idf':
+            idf = ii.get_idf(args.term)
+            print(f"Inverse document frequency of '{args.term}': {idf:.2f}")
+
+        case 'tfidf':
+            tf_idf = ii.get_tf_idf(args.doc_id, args.term)
+            print(f"TF-IDF score of '{args.term}' in document '{args.doc_id}': {tf_idf:.2f}")
+
+        case 'bm25idf':
+            bm25idf = ii.get_bm25_idf(args.term)
+            print(f"BM25 IDF score of '{args.term}': {bm25idf:.2f}")
+
+        case 'bm25tf':
+            bm25tf = ii.get_bm25_tf(args.doc_id, args.term, k1=args.k1, b=args.b)
+            print(f"BM25 TF score of '{args.term}' in document '{args.doc_id}': {bm25tf:.2f}")
+
+        case 'bm25search':
+            print(f'Searching for: {args.query}')
+            movies_scores: list[tuple[int, float]] = ii.bm25_search(args.query, args.limit)
+            for i, (doc_id, score) in enumerate(movies_scores, 1):
+                print(f'{i}. ({doc_id}) {ii.docmap[doc_id]["title"]} - Score: {score:.2f}')
+
+
+        case 'build':
+            build_command()
+        case _:
+            parser.print_help()
+
+
+if __name__ == '__main__':
+    main()
+import re
+import json
+import numpy as np
+from lib.semantic_search import SemanticSearch, cosine_similarity
+from lib.search_utils import CACHE_DIR, load_movies
+
+def chunk_text(text: str, size: int, overlap: int) -> list[str]:
+    if size <= 0:
+        raise ValueError('Chunk size must be positive.')
+    if not 0 <= overlap < size:
+        raise ValueError('Overlap must be >= 0 and less than chunk size.')
+
+    words = text.split()
+
+    return [
+        ' '.join(words[start:start + size])
+        for start in range(0, max(len(words) - overlap, 1), size - overlap)
+    ]
+
+def semantic_chunk_text(text: str, max_size: int, overlap: int) -> list[str]:
+    text = text.strip()
+    if not text:
+        return []
+
+    if max_size <= 0:
+        raise ValueError('Chunk max size must be positive.')
+    if not 0 <= overlap < max_size:
+        raise ValueError('Overlap must be >= 0 and less than chunk size.')
+
+    sentences = re.split(r'(?<=[.!?])\s+', text)
+
+    return [
+        ' '.join(sentences[start:start + max_size])
+        for start in range(0, max(len(sentences) - overlap, 1), max_size - overlap)
+    ]
+
+class ChunkedSemanticSearch(SemanticSearch):
+    def __init__(self, model_name: str = 'all-MiniLM-L6-v2') -> None:
+        super().__init__(model_name)
+        self.chunk_embeddings = None
+        self.chunk_metadata = None
+        self.chunk_embeddings_path = CACHE_DIR / 'chunk_embeddings.npy'
+        self.chunk_metadata_path = CACHE_DIR / 'chunk_metadata.json'
+
+    def build_chunk_embeddings(self, documents: list[dict]) -> np.ndarray:
+        self.documents = documents
+        self.document_map = {}
+        self.chunk_metadata = []
+        chunks: list[str] = []
+        for i, doc in enumerate(documents):
+            self.document_map[doc['id']] = doc
+            if not doc['description']:
+                continue
+
+            current_chunks = semantic_chunk_text(doc['description'], 4, 1)
+            chunks.extend(current_chunks)
+            self.chunk_metadata.extend(
+                [
+                    {
+                        'movie_idx': i,
+                        'chunk_idx': j,
+                        'total_chunks': len(current_chunks)
+                    }
+                    for j in range(len(current_chunks))
+                ]
+            )
+
+        self.chunk_embeddings = self.model.encode(chunks, show_progress_bar=True)
+
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        np.save(self.chunk_embeddings_path, self.chunk_embeddings)
+        with open(self.chunk_metadata_path, 'w') as f:
+            json.dump({'chunks': self.chunk_metadata, 'total_chunks': len(chunks)}, f, indent=2)
+
+        return self.chunk_embeddings
+
+    def load_or_create_chunk_embeddings(self, documents: list[dict]) -> np.ndarray:
+        if self.chunk_embeddings_path.exists() and self.chunk_metadata_path.exists():
+            self.chunk_embeddings = np.load(self.chunk_embeddings_path)
+            with open(self.chunk_metadata_path, 'r') as f:
+                self.chunk_metadata = json.load(f)['chunks']
+
+            self.documents = documents
+            self.document_map = {}
+            for doc in documents:
+                self.document_map[doc['id']] = doc
+            return self.chunk_embeddings
+
+        return self.build_chunk_embeddings(documents)
+
+    def search_chunks(self, query: str, limit: int = 10):
+        if self.chunk_embeddings is None or self.documents is None:
+            raise ValueError('No chunk embeddings loaded. Call `load_or_create_chunk_embeddings` first.')
+
+        query_embedding = self.generate_embedding(query)
+
+        scores = [
+            {
+                'chunk_idx': meta['chunk_idx'],
+                'movie_idx': meta['movie_idx'],
+                'score': cosine_similarity(query_embedding, emb)
+            }
+            for emb, meta in zip(self.chunk_embeddings, self.chunk_metadata)
+        ]
+
+        best_chunks = {}
+        for score in scores:
+            current_id = score['movie_idx']
+            current_score = score['score']
+            if (current_id not in best_chunks) or (current_score > best_chunks[current_id]):
+                best_chunks[current_id] = current_score
+        best_chunks = dict(sorted(best_chunks.items(), key=lambda item: item[1], reverse=True)[:limit])
+
+        return [
+                {
+                'id': self.documents[id]['id'],
+                'title': self.documents[id]['title'],
+                'document': self.documents[id]['description'][:100],
+                'score': round(score, 3),
+            }
+            for id, score in best_chunks.items()
+        ]
+
+def embed_chunks():
+    css = ChunkedSemanticSearch()
+    movies =  load_movies()
+    embeds = css.load_or_create_chunk_embeddings(movies)
+    return embeds
+
+def chunked_semantic_search(query: str, limit: int) -> None:
+    css = ChunkedSemanticSearch()
+    movies = load_movies()
+    css.load_or_create_chunk_embeddings(movies)
+    results = css.search_chunks(query, limit)
+
+    for i, res in enumerate(results, 1):
+        title = res['title']
+        score = res['score']
+        document = res['document']
+
+        print(f"\n{i}. {title} (score: {score:.4f})")
+        print(f"   {document}...")
+from lib.keyword_search import InvertedIndex
+from lib.chunk_semantic_search import ChunkedSemanticSearch
+
+class HybridSearch:
+    def __init__(self, documents: list[dict]) -> None:
+        self.documents = documents
+        self.semantic_search = ChunkedSemanticSearch()
+        self.semantic_search.load_or_create_chunk_embeddings(documents)
+
+        self.idx = InvertedIndex()
+        if not self.idx.index_path.exists():
+            self.idx.build()
+            self.idx.save()
+        self.idx.load()
+
+    def _bm25_search(self, query: str, limit: int) -> list[tuple[int, float]]:
+        return self.idx.bm25_search(query, limit)
+
+    def weighted_search(self, query: str, alpha: float, limit: int = 5) -> dict:
+        # keyword scores is a list of tuple: doc_id, score
+        kw_scores = self._bm25_search(query, limit*500)
+        kw_normalized_scores = normalize([s[1] for s in kw_scores])
+        results = {
+                s[0]: {
+                    'kw_score': n
+                }
+            for s, n in zip(kw_scores, kw_normalized_scores)
+        }
+
+        # semantic scores is a list of dicts: id, title document, score
+        sm_scores = self.semantic_search.search_chunks(query, limit*500)
+        sm_normalized_scores = normalize([s['score'] for s in sm_scores])
+        for sm_score, sm_n_score in zip(sm_scores, sm_normalized_scores):
+            if sm_score['id'] not in results:
+                results[sm_score['id']] = {}
+            results[sm_score['id']]['title'] = sm_score['title']
+            results[sm_score['id']]['document'] = sm_score['document']
+            results[sm_score['id']]['sm_score'] = sm_n_score
+
+        for res in results:
+            current_res = results[res]
+            current_res['hybrid_score'] = hybrid_score(current_res.get('kw_score', 0), current_res.get('sm_score', 0), alpha)
+
+        return dict(sorted(results.items(), key=lambda item: item[1]['hybrid_score'], reverse=True)[:limit])
+
+
+
+    def rrf_search(self, query: str, k: int, limit: int = 10) -> dict:
+        # keyword scores is a list of tuple: doc_id, score
+        kw_scores = self._bm25_search(query, limit*500)
+        # semantic scores is a list of dicts: id, title document, score
+        sm_scores = self.semantic_search.search_chunks(query, limit*500)
+
+        results = {
+            kw[0] : {'kw_score': i}
+            for i, kw in enumerate(kw_scores, 1)
+        }
+        for i, sm in enumerate(sm_scores, 1):
+            id = sm['id']
+            if id not in results:
+                results[id] = {}
+            results[id]['title'] = sm['title']
+            results[id]['document'] = sm['document']
+            results[id]['sm_score'] = i
+
+        for res in results:
+            current_res = results[res]
+            current_res['rrf_score'] = rrf_score(current_res.get('kw_score', 10000), k) + rrf_score(current_res.get('sm_score', 10000), k)
+
+        return dict(sorted(results.items(), key=lambda item: item[1]['rrf_score'], reverse=True)[:limit])
+
+def normalize(scores: list) -> list:
+    if not scores:
+        return []
+
+    min_score, max_score = min(scores), max(scores)
+    if min_score == max_score:
+        return [1.0] * len(scores)
+
+    return [(score - min_score) / (max_score - min_score) for score in scores]
+
+def hybrid_score(bm25_score: float, semantic_score: float, alpha: float = 0.5) -> float:
+    return alpha * bm25_score + (1 - alpha) * semantic_score
+
+def rrf_score(rank: int, k: int = 60) -> float:
+    return 1 / (k + rank)
+import string
+import pickle
+import math
+from collections import Counter, defaultdict
+from nltk.stem import PorterStemmer
+from lib.search_utils import load_movies, load_stopwords, CACHE_DIR, BM25_B, BM25_K1
+
+_PUNCT_TABLE = str.maketrans('', '', string.punctuation)
+
+def _clean(text: str) -> str:
+    return text.lower().translate(_PUNCT_TABLE)
+
+_STOPWORDS = {_clean(sw) for sw in load_stopwords()}
+_STEMMER = PorterStemmer()
+
+def _tokens(text: str) -> list[str]:
+    clean_tokens = [t for t in _clean(text).split() if t not in _STOPWORDS]
+    return [_STEMMER.stem(t) for t in clean_tokens]
+
+def _tokenize_term(term: str) -> str:
+    tokens = _tokens(term)
+    if len(tokens) != 1:
+        raise ValueError(f"Expected a single token, got {len(tokens)}: {tokens}")
+    return tokens[0]
+
+CACHE_FILES = {
+    "index.pkl": "index",
+    "docmap.pkl": "docmap",
+    "term_frequencies.pkl": "term_frequencies",
+    "doc_lengths.pkl": "doc_lengths",
+}
+
+class InvertedIndex:
+    def __init__(self) -> None:
+        self.index: dict[str, set[int]] = {}
+        self.docmap: dict[int, dict] = {}
+        self.term_frequencies: dict[int, Counter] = {}
+        self.doc_lengths: dict = {}
+        self.index_path = CACHE_DIR / 'index.pkl'
+        self.docmap_path = CACHE_DIR / 'docmap.pkl'
+        self.term_frequencies_path = CACHE_DIR / 'term_frequencies.pkl'
+        self.doc_lengths_path = CACHE_DIR / 'doc_lengths.pkl'
+
+    def __add_document(self, doc_id: int, text: str) -> None:
+        tokens = _tokens(text)
+        for token in tokens:
+            self.index.setdefault(token, set()).add(doc_id)
+        self.term_frequencies.setdefault(doc_id, Counter()).update(tokens)
+        self.doc_lengths[doc_id] = len(tokens)
+
+    def get_documents(self, term: str) -> list[int]:
+        return sorted(self.index.get(term, set()))
+
+    def build(self) -> None:
+        movies: list[dict] = load_movies()
+        for movie in movies:
+            self.__add_document(movie['id'], f'{movie["title"]} {movie["description"]}')
+            self.docmap[movie['id']] = movie
+
+    def save(self) -> None:
+        # First make sure cache dir exists
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+        for filename, attr in CACHE_FILES.items():
+            with open(CACHE_DIR / filename, 'wb') as f:
+                pickle.dump(getattr(self, attr), f)
+
+    def load(self) -> None:
+        for filename, attr in CACHE_FILES.items():
+            with open(CACHE_DIR / filename, 'rb') as f:
+                setattr(self, attr, pickle.load(f))
+
+
+    def search(self, query: str, limit: int = 5) -> list[dict]:
+        if limit <= 0:
+            return []
+        matches: list[dict] = []
+        seen: set[int] = set()
+
+        for token in _tokens(query):
+            for doc_id in self.get_documents(token):
+                if doc_id in seen:
+                    continue
+
+                seen.add(doc_id)
+                matches.append(self.docmap[doc_id])
+                if len(matches) >= limit:
+                    return matches
+        return matches
+
+    def _doc_freq(self, token: str) -> int:
+        return len(self.index.get(token, set()))
+
+    def get_tf(self, doc_id: int, term: str) -> int:
+        token = _tokenize_term(term)
+        return self.term_frequencies.get(doc_id, Counter())[token]
+
+    def get_idf(self, term: str) -> float:
+        token = _tokenize_term(term)
+        total_doc_count = len(self.docmap)
+        term_match_doc_count = self._doc_freq(token)
+        return math.log((total_doc_count + 1) / (term_match_doc_count + 1))
+
+    def get_tf_idf(self, doc_id: int, term: str) -> float:
+        return self.get_tf(doc_id, term) * self.get_idf(term)
+
+    def get_bm25_idf(self, term: str) -> float:
+        token = _tokenize_term(term)
+        total_doc_count = len(self.docmap)
+        term_match_doc_count = self._doc_freq(token)
+        return math.log((total_doc_count - term_match_doc_count + 0.5) / (term_match_doc_count + 0.5) + 1)
+
+    def __get_avg_doc_length(self) -> float:
+        if len(self.doc_lengths) == 0:
+            return 0.0
+        return sum(self.doc_lengths.values()) / len(self.doc_lengths)
+
+    def get_bm25_tf(self, doc_id: int, term: str, k1: float = BM25_K1, b: float = BM25_B) -> float:
+        tf = self.get_tf(doc_id, term)
+        if self.__get_avg_doc_length() > 0:
+            length_norm = 1 - b + b * (self.doc_lengths.get(doc_id, 0) / self.__get_avg_doc_length())
+        else:
+            length_norm = 1
+        return (tf * (k1 + 1)) / (tf + k1 * length_norm)
+
+    def bm25(self, doc_id: int, term: str) -> float:
+        return self.get_bm25_tf(doc_id, term) * self.get_bm25_idf(term)
+
+    def bm25_search(self, query: str, limit: int = 5) -> list[tuple[int, float]]:
+        query_tokens = _tokens(query)
+        scores: dict[int, float] = defaultdict(float)
+        for token in query_tokens:
+            index = self.index.get(token, set())
+            for doc_id in index:
+                scores[doc_id] += self.bm25(doc_id, token)
+        return sorted(scores.items(), key=lambda item: item[1], reverse=True)[:limit]
+
+
+
+def build_command() -> InvertedIndex:
+    ii = InvertedIndex()
+    ii.build()
+    ii.save()
+    return ii
+
+import os
+from textwrap import dedent
+from dotenv import load_dotenv
+from openai import OpenAI
+from openai.types.chat import ChatCompletionMessageParam
+
+def ask_ai(query: str):
+    load_dotenv()
+    api_key = os.environ.get('OPENROUTER_API_KEY')
+    if not api_key:
+        raise RuntimeError('OPENROUTER_API_KEY environment variable not set')
+
+    client = OpenAI(
+        base_url='https://openrouter.ai/api/v1',
+        api_key=api_key,
+    )
+    content = f"""Fix any spelling errors in the user-provided movie search query below.
+    Correct only clear, high-confidence typos. Do not rewrite, add, remove, or reorder words.
+    Preserve punctuation and capitalization unless a change is required for a typo fix.
+    If there are no spelling errors, or if you're unsure, output the original query unchanged.
+    Output only the final query text, nothing else.
+    User query: "{query}"
+    """
+
+    messages: list[ChatCompletionMessageParam] = [
+        {
+            "role": "user",
+            "content": dedent(content),
+        }
+    ]
+    response = client.chat.completions.create(model='openrouter/free', messages=messages)
+    corrected = (response.choices[0].message.content or query).strip().strip('"')
+    return corrected
+import json
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+CACHE_DIR = PROJECT_ROOT / 'cache'
+BM25_K1 = 1.5
+BM25_B = 0.75
+
+def load_movies() -> list[dict]:
+    with open(PROJECT_ROOT / 'data' / 'movies.json', 'r') as f:
+        return json.load(f)['movies']
+
+def load_stopwords() -> list[str]:
+    with open(PROJECT_ROOT / 'data' / 'stopwords.txt', 'r') as f:
+        return f.read().splitlines()
+import numpy as np
+from sentence_transformers import SentenceTransformer
+from lib.search_utils import CACHE_DIR, load_movies
+
+def cosine_similarity(vec1: np.ndarray, vec2: np.ndarray) -> float:
+    dot_product = np.dot(vec1, vec2)
+    norm1 = np.linalg.norm(vec1)
+    norm2 = np.linalg.norm(vec2)
+
+    if norm1 == 0 or norm2 == 0:
+        return 0.0
+
+    return dot_product / (norm1 * norm2)
+
+class SemanticSearch:
+    def __init__(self, model_name: str = 'all-MiniLM-L6-v2') -> None:
+        self.model = SentenceTransformer(model_name)
+        self.embeddings = None
+        self.embeddings_path = CACHE_DIR / 'movie_embeddings.npy'
+        self.documents = None
+        self.document_map = None
+
+    def generate_embedding(self, text: str) -> np.ndarray:
+        if not text.strip():
+            raise ValueError('Text must not be empty or whitespace.')
+        return self.model.encode([text])[0]
+
+    def build_embeddings(self, documents: list[dict]) -> np.ndarray:
+        self.documents = documents
+        self.document_map = {}
+        movies = []
+        for doc in documents:
+            self.document_map[doc['id']] = doc
+            movies.append(f'{doc["title"]}: {doc["description"]}')
+        self.embeddings = self.model.encode(movies, show_progress_bar=True)
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        np.save(self.embeddings_path, self.embeddings)
+        return self.embeddings
+
+    def load_or_create_embeddings(self, documents: list[dict]) -> np.ndarray:
+        if self.embeddings_path.exists():
+            self.embeddings = np.load(self.embeddings_path)
+
+            if len(self.embeddings) == len(documents):
+                self.documents = documents
+                self.document_map = {}
+                for doc in documents:
+                    self.document_map[doc['id']] = doc
+                return self.embeddings
+
+        return self.build_embeddings(documents)
+
+    def search(self, query: str, limit: int) -> list[dict]:
+        if self.embeddings is None or self.documents is None:
+            raise ValueError('No embeddings loaded. Call `load_or_create_embeddings` first.')
+
+        query_embedding = self.generate_embedding(query)
+        scores = [
+            (cosine_similarity(query_embedding, emb), doc)
+            for emb, doc in zip(self.embeddings, self.documents)
+        ]
+        scores.sort(key=lambda item: item[0], reverse=True)
+
+        return [
+            {'score': score, 'title': doc['title'], 'description': doc['description']}
+            for score, doc in scores[:limit]
+        ]
+
+
+def verify_model() -> None:
+    model = SemanticSearch().model
+    print(f'Model loaded: {model}')
+    print(f'Max sequence length: {model.max_seq_length}')
+
+def verify_embeddings() -> None:
+    ss = SemanticSearch()
+    movies = load_movies()
+    embeddings = ss.load_or_create_embeddings(movies)
+    documents = ss.documents
+
+    print(f"Number of docs:   {len(documents)}")
+    print(f"Embeddings shape: {embeddings.shape[0]} vectors in {embeddings.shape[1]} dimensions")
+
+def embed_text(text: str) -> None:
+    ss = SemanticSearch()
+    embedding = ss.generate_embedding(text)
+    print(f'Text: {text}')
+    print(f'First 3 dimensions: {embedding[:3]}')
+    print(f'Dimensions: {embedding.shape[0]}')
+
+def embed_query_text(query: str) -> None:
+    ss = SemanticSearch()
+    embedding = ss.generate_embedding(query)
+
+    print(f"Query: {query}")
+    print(f"First 3 dimensions: {embedding[:3]}")
+    print(f"Shape: {embedding.shape}")
+
+def semantic_search(query: str, limit: int) -> None:
+    ss = SemanticSearch()
+    movies = load_movies()
+    ss.load_or_create_embeddings(movies)
+    results = ss.search(query, limit)
+
+    for i, res in enumerate(results, 1):
+        desc = res['description']
+        desc = desc if len(desc) <= 100 else desc[:100] + '...'
+        print(f'{i}. {res["title"]} (score: {res["score"]:.4f})')
+        print(f'    {desc}\n')
+import argparse
+
+from lib.semantic_search import embed_query_text, embed_text, verify_embeddings, verify_model, semantic_search
+from lib.chunk_semantic_search import chunk_text, chunked_semantic_search, embed_chunks, semantic_chunk_text
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Semantic Search CLI")
+    subparsers = parser.add_subparsers(dest='command', help='Available commands')
+
+    text_parser = subparsers.add_parser('embed-text', help='Embed text.')
+    text_parser.add_argument('text', type=str, help='Text to be embedded.')
+
+    query_parser = subparsers.add_parser('embed-query', help='Embed text.')
+    query_parser.add_argument('query', type=str, help='Query to be embedded.')
+
+    subparsers.add_parser('verify', help='Verify model.')
+    subparsers.add_parser('verify-embeddings', help='Verify embeddings.')
+
+    search_parser = subparsers.add_parser('search', help='Search movies using semantic search.')
+    search_parser.add_argument('query', type=str, help='Search query')
+    search_parser.add_argument('--limit', type=int, default=5, help='Max results')
+
+    chunk_parser = subparsers.add_parser('chunk', help='Chunk given text into smaller pieces.')
+    chunk_parser.add_argument('text', type=str, help='Text to chunk.')
+    chunk_parser.add_argument('--chunk-size', type=int, default=200, help='Chunk size in words.')
+    chunk_parser.add_argument('--overlap', type=int, default=40, help='Chunk overlap size in words.')
+
+    semantic_chunk_parser = subparsers.add_parser('semantic-chunk', help='Chunk semantically given text into smaller pieces.')
+    semantic_chunk_parser.add_argument('text', type=str, help='Text to chunk.')
+    semantic_chunk_parser.add_argument('--max-chunk-size', type=int, default=4, help='Max chunk size in sentences.')
+    semantic_chunk_parser.add_argument('--overlap', type=int, default=0, help='Chunk overlap size in sentences.')
+
+    subparsers.add_parser('embed-chunks', help='Create chunk embeddings.')
+
+    search_chunked_parser = subparsers.add_parser('search-chunked', help='Search movies using chunked semantic search.')
+    search_chunked_parser.add_argument('query', type=str, help='Search query')
+    search_chunked_parser.add_argument('--limit', type=int, default=5, help='Max results')
+
+    args = parser.parse_args()
+
+
+    match args.command:
+        case 'embed-text':
+            embed_text(args.text)
+        case 'embed-query':
+            embed_query_text(args.query)
+
+        case 'search':
+            semantic_search(args.query, args.limit)
+
+        case 'chunk':
+            chunks = chunk_text(args.text, args.chunk_size, args.overlap)
+            print(f'Chunking {len(args.text)} characters')
+            for i, chunk in enumerate(chunks, 1):
+                print(f'{i}. {chunk}')
+
+        case 'semantic-chunk':
+            chunks = semantic_chunk_text(args.text, args.max_chunk_size, args.overlap)
+            print(f'Semantically chunking {len(args.text)} characters')
+            for i, chunk in enumerate(chunks, 1):
+                print(f'{i}. {chunk}')
+
+        case 'embed-chunks':
+            embeds = embed_chunks()
+            print(f"Generated {len(embeds)} chunked embeddings")
+
+        case 'search-chunked':
+            chunked_semantic_search(args.query, args.limit)
+
+        case 'verify':
+            verify_model()
+        case 'verify-embeddings':
+            verify_embeddings()
+        case _:
+            parser.print_help()
+            raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
+import os
+from dotenv import load_dotenv
+from openai import OpenAI
+from openai.types.chat import ChatCompletionMessageParam
+
+
+load_dotenv()
+api_key = os.environ.get("OPENROUTER_API_KEY")
+if not api_key:
+    raise RuntimeError("OPENROUTER_API_KEY environment variable not set")
+
+client = OpenAI(
+    base_url="https://openrouter.ai/api/v1",
+    api_key=api_key,
+)
+
+messages: list[ChatCompletionMessageParam] = [
+    {
+        "role": "user",
+        "content": "Why is Boot.dev such a great place to learn about RAG? Use one paragraph maximum.",
+    }
+]
+
+response = client.chat.completions.create(model='openrouter/free', messages=messages)
+print(response.choices[0].message.content)
+print(f'Prompt tokens: {response.usage.prompt_tokens}')
+print(f'Response tokens: {response.usage.completion_tokens}')
+import argparse
+
+from lib.search_utils import load_movies
+from lib.hybrid_search import HybridSearch, normalize
+from lib.query_enhancement import ask_ai
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description='Hybrid Search CLI')
+    subparsers = parser.add_subparsers(dest='command', help='Available commands')
+
+    normalize_parser = subparsers.add_parser('normalize', help='Normalize given values.')
+    normalize_parser.add_argument('scores', type=float, help='Scores to be normalized', nargs='*')
+
+    weighted_parser = subparsers.add_parser('weighted-search', help='Search movies using keyword and semantic weighted search.')
+    weighted_parser.add_argument('query', type=str, help='Search query')
+    weighted_parser.add_argument('--alpha', type=float, default=0.5, help='Alpha (weighting between keyword and semantic.)')
+    weighted_parser.add_argument('--limit', type=int, default=5, help='Max results')
+
+    rrf_parser = subparsers.add_parser('rrf-search', help='Search movies using keyword and semantic rrf search.')
+    rrf_parser.add_argument('query', type=str, help='Search query')
+    rrf_parser.add_argument('-k', type=int, default=60, help='K (importance of top vs bot results)')
+    rrf_parser.add_argument('--limit', type=int, default=5, help='Max results')
+    rrf_parser.add_argument('--enhance', type=str, choices=['spell', 'rewrite'], help='Query enhancement method')
+
+    args = parser.parse_args()
+
+    if args.command in ['weighted-search', 'rrf-search']:
+        hs = HybridSearch(load_movies())
+
+
+    match args.command:
+        case 'normalize':
+            scores = normalize(args.scores)
+            for score in scores:
+                print(f'* {score:.4f}')
+
+        case 'weighted-search':
+            results = hs.weighted_search(args.query, args.alpha, args.limit)
+            for i, res in enumerate(results.values(), 1):
+                print(f'{i}. {res["title"]}')
+                print(f'    Hybrid Score: {res["hybrid_score"]:.3f}')
+                print(f'    BM25: {res["kw_score"]:.3f}, Semantic: {res["sm_score"]:.3f}')
+                print(f'    {res["document"]}...')
+
+        case 'rrf-search':
+            query = args.query
+            if args.enhance in ['spell', 'rewrite']:
+                query = ask_ai(args.query, args.enhance)
+                print(f"Enhanced query ({args.enhance}): '{args.query}' -> '{query}'\n")
+            results = hs.rrf_search(query, args.k, args.limit)
+            for i, res in enumerate(results.values(), 1):
+                print(f'{i}. {res["title"]}')
+                print(f'    RRF Score: {res["rrf_score"]:.3f}')
+                print(f'    BM25 Rank: {res.get("kw_score", None)}, Semantic Rank: {res.get("sm_score", None)}')
+                print(f'    {res["document"]}...')
+
+        case _:
+            parser.print_help()
+
+
+if __name__ == "__main__":
+    main()
+import argparse
+from lib.keyword_search import InvertedIndex, build_command
+from lib.search_utils import BM25_B, BM25_K1
+
+def _load_index() -> InvertedIndex | None:
+    ii = InvertedIndex()
+    try:
+        ii.load()
+    except FileNotFoundError:
+        print('Cached files not found. Run "build" first.')
+        return None
+    return ii
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description='Keyword Search CLI')
+    subparsers = parser.add_subparsers(dest='command', help='Available commands')
+
+    search_parser = subparsers.add_parser('search', help='Search movies using keywords')
+    search_parser.add_argument('query', type=str, help='Search query')
+
+    tf_parser = subparsers.add_parser('tf', help='Search terms frequency')
+    tf_parser.add_argument('doc_id', type=int, help='TF doc_id')
+    tf_parser.add_argument('term', type=str, help='TF term')
+
+    idf_parser = subparsers.add_parser('idf', help='Search terms IDF')
+    idf_parser.add_argument('term', type=str, help='IDF term')
+
+    tfidf_parser = subparsers.add_parser('tfidf', help='Search terms TF-IDF')
+    tfidf_parser.add_argument('doc_id', type=int, help='TF-IDF doc_id')
+    tfidf_parser.add_argument('term', type=str, help='TF-IDF term')
+
+    bm25_idf_parser = subparsers.add_parser('bm25idf', help='Get BM25 IDF score for a given term')
+    bm25_idf_parser.add_argument('term', type=str, help='Term to get BM25 IDF score for')
+
+    bm25_tf_parser = subparsers.add_parser('bm25tf', help='Get BM25 TF score for a given document ID and term')
+    bm25_tf_parser.add_argument('doc_id', type=int, help='Document ID')
+    bm25_tf_parser.add_argument('term', type=str, help='Term to get BM25 TF score for')
+    bm25_tf_parser.add_argument('k1', type=float, nargs='?', default=BM25_K1, help='Tunable BM25 K1 parameter')
+    bm25_tf_parser.add_argument('b', type=float, nargs='?', default=BM25_B, help='Tunable BM25 b parameter')
+
+    bm25search_parser = subparsers.add_parser('bm25search', help='Search movies using full BM25 scoring')
+    bm25search_parser.add_argument('query', type=str, help='Search query')
+    bm25search_parser.add_argument('--limit', type=int, default=5, help='Max results')
+
+    subparsers.add_parser('build', help='Build the inverted index and save it to disk.')
+
+    args = parser.parse_args()
+
+    if args.command not in (None, 'build'):
+        if (ii := _load_index()) is None: return
+
+    match args.command:
+        case 'search':
+            print(f'Searching for: {args.query}')
+            movies_list: list[dict] = ii.search(args.query)
+            for i, movie in enumerate(movies_list, 1):
+                print(f'{i}. {movie["title"]} ; {movie["id"]}')
+
+        case 'tf':
+            print(ii.get_tf(args.doc_id, args.term))
+
+        case 'idf':
+            idf = ii.get_idf(args.term)
+            print(f"Inverse document frequency of '{args.term}': {idf:.2f}")
+
+        case 'tfidf':
+            tf_idf = ii.get_tf_idf(args.doc_id, args.term)
+            print(f"TF-IDF score of '{args.term}' in document '{args.doc_id}': {tf_idf:.2f}")
+
+        case 'bm25idf':
+            bm25idf = ii.get_bm25_idf(args.term)
+            print(f"BM25 IDF score of '{args.term}': {bm25idf:.2f}")
+
+        case 'bm25tf':
+            bm25tf = ii.get_bm25_tf(args.doc_id, args.term, k1=args.k1, b=args.b)
+            print(f"BM25 TF score of '{args.term}' in document '{args.doc_id}': {bm25tf:.2f}")
+
+        case 'bm25search':
+            print(f'Searching for: {args.query}')
+            movies_scores: list[tuple[int, float]] = ii.bm25_search(args.query, args.limit)
+            for i, (doc_id, score) in enumerate(movies_scores, 1):
+                print(f'{i}. ({doc_id}) {ii.docmap[doc_id]["title"]} - Score: {score:.2f}')
+
+
+        case 'build':
+            build_command()
+        case _:
+            parser.print_help()
+
+
+if __name__ == '__main__':
+    main()
+import re
+import json
+import numpy as np
+from lib.semantic_search import SemanticSearch, cosine_similarity
+from lib.search_utils import CACHE_DIR, load_movies
+
+def chunk_text(text: str, size: int, overlap: int) -> list[str]:
+    if size <= 0:
+        raise ValueError('Chunk size must be positive.')
+    if not 0 <= overlap < size:
+        raise ValueError('Overlap must be >= 0 and less than chunk size.')
+
+    words = text.split()
+
+    return [
+        ' '.join(words[start:start + size])
+        for start in range(0, max(len(words) - overlap, 1), size - overlap)
+    ]
+
+def semantic_chunk_text(text: str, max_size: int, overlap: int) -> list[str]:
+    text = text.strip()
+    if not text:
+        return []
+
+    if max_size <= 0:
+        raise ValueError('Chunk max size must be positive.')
+    if not 0 <= overlap < max_size:
+        raise ValueError('Overlap must be >= 0 and less than chunk size.')
+
+    sentences = re.split(r'(?<=[.!?])\s+', text)
+
+    return [
+        ' '.join(sentences[start:start + max_size])
+        for start in range(0, max(len(sentences) - overlap, 1), max_size - overlap)
+    ]
+
+class ChunkedSemanticSearch(SemanticSearch):
+    def __init__(self, model_name: str = 'all-MiniLM-L6-v2') -> None:
+        super().__init__(model_name)
+        self.chunk_embeddings = None
+        self.chunk_metadata = None
+        self.chunk_embeddings_path = CACHE_DIR / 'chunk_embeddings.npy'
+        self.chunk_metadata_path = CACHE_DIR / 'chunk_metadata.json'
+
+    def build_chunk_embeddings(self, documents: list[dict]) -> np.ndarray:
+        self.documents = documents
+        self.document_map = {}
+        self.chunk_metadata = []
+        chunks: list[str] = []
+        for i, doc in enumerate(documents):
+            self.document_map[doc['id']] = doc
+            if not doc['description']:
+                continue
+
+            current_chunks = semantic_chunk_text(doc['description'], 4, 1)
+            chunks.extend(current_chunks)
+            self.chunk_metadata.extend(
+                [
+                    {
+                        'movie_idx': i,
+                        'chunk_idx': j,
+                        'total_chunks': len(current_chunks)
+                    }
+                    for j in range(len(current_chunks))
+                ]
+            )
+
+        self.chunk_embeddings = self.model.encode(chunks, show_progress_bar=True)
+
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        np.save(self.chunk_embeddings_path, self.chunk_embeddings)
+        with open(self.chunk_metadata_path, 'w') as f:
+            json.dump({'chunks': self.chunk_metadata, 'total_chunks': len(chunks)}, f, indent=2)
+
+        return self.chunk_embeddings
+
+    def load_or_create_chunk_embeddings(self, documents: list[dict]) -> np.ndarray:
+        if self.chunk_embeddings_path.exists() and self.chunk_metadata_path.exists():
+            self.chunk_embeddings = np.load(self.chunk_embeddings_path)
+            with open(self.chunk_metadata_path, 'r') as f:
+                self.chunk_metadata = json.load(f)['chunks']
+
+            self.documents = documents
+            self.document_map = {}
+            for doc in documents:
+                self.document_map[doc['id']] = doc
+            return self.chunk_embeddings
+
+        return self.build_chunk_embeddings(documents)
+
+    def search_chunks(self, query: str, limit: int = 10):
+        if self.chunk_embeddings is None or self.documents is None:
+            raise ValueError('No chunk embeddings loaded. Call `load_or_create_chunk_embeddings` first.')
+
+        query_embedding = self.generate_embedding(query)
+
+        scores = [
+            {
+                'chunk_idx': meta['chunk_idx'],
+                'movie_idx': meta['movie_idx'],
+                'score': cosine_similarity(query_embedding, emb)
+            }
+            for emb, meta in zip(self.chunk_embeddings, self.chunk_metadata)
+        ]
+
+        best_chunks = {}
+        for score in scores:
+            current_id = score['movie_idx']
+            current_score = score['score']
+            if (current_id not in best_chunks) or (current_score > best_chunks[current_id]):
+                best_chunks[current_id] = current_score
+        best_chunks = dict(sorted(best_chunks.items(), key=lambda item: item[1], reverse=True)[:limit])
+
+        return [
+                {
+                'id': self.documents[id]['id'],
+                'title': self.documents[id]['title'],
+                'document': self.documents[id]['description'][:100],
+                'score': round(score, 3),
+            }
+            for id, score in best_chunks.items()
+        ]
+
+def embed_chunks():
+    css = ChunkedSemanticSearch()
+    movies =  load_movies()
+    embeds = css.load_or_create_chunk_embeddings(movies)
+    return embeds
+
+def chunked_semantic_search(query: str, limit: int) -> None:
+    css = ChunkedSemanticSearch()
+    movies = load_movies()
+    css.load_or_create_chunk_embeddings(movies)
+    results = css.search_chunks(query, limit)
+
+    for i, res in enumerate(results, 1):
+        title = res['title']
+        score = res['score']
+        document = res['document']
+
+        print(f"\n{i}. {title} (score: {score:.4f})")
+        print(f"   {document}...")
+from lib.keyword_search import InvertedIndex
+from lib.chunk_semantic_search import ChunkedSemanticSearch
+
+class HybridSearch:
+    def __init__(self, documents: list[dict]) -> None:
+        self.documents = documents
+        self.semantic_search = ChunkedSemanticSearch()
+        self.semantic_search.load_or_create_chunk_embeddings(documents)
+
+        self.idx = InvertedIndex()
+        if not self.idx.index_path.exists():
+            self.idx.build()
+            self.idx.save()
+        self.idx.load()
+
+    def _bm25_search(self, query: str, limit: int) -> list[tuple[int, float]]:
+        return self.idx.bm25_search(query, limit)
+
+    def weighted_search(self, query: str, alpha: float, limit: int = 5) -> dict:
+        # keyword scores is a list of tuple: doc_id, score
+        kw_scores = self._bm25_search(query, limit*500)
+        kw_normalized_scores = normalize([s[1] for s in kw_scores])
+        results = {
+                s[0]: {
+                    'kw_score': n
+                }
+            for s, n in zip(kw_scores, kw_normalized_scores)
+        }
+
+        # semantic scores is a list of dicts: id, title document, score
+        sm_scores = self.semantic_search.search_chunks(query, limit*500)
+        sm_normalized_scores = normalize([s['score'] for s in sm_scores])
+        for sm_score, sm_n_score in zip(sm_scores, sm_normalized_scores):
+            if sm_score['id'] not in results:
+                results[sm_score['id']] = {}
+            results[sm_score['id']]['title'] = sm_score['title']
+            results[sm_score['id']]['document'] = sm_score['document']
+            results[sm_score['id']]['sm_score'] = sm_n_score
+
+        for res in results:
+            current_res = results[res]
+            current_res['hybrid_score'] = hybrid_score(current_res.get('kw_score', 0), current_res.get('sm_score', 0), alpha)
+
+        return dict(sorted(results.items(), key=lambda item: item[1]['hybrid_score'], reverse=True)[:limit])
+
+
+
+    def rrf_search(self, query: str, k: int, limit: int = 10) -> dict:
+        # keyword scores is a list of tuple: doc_id, score
+        kw_scores = self._bm25_search(query, limit*500)
+        # semantic scores is a list of dicts: id, title document, score
+        sm_scores = self.semantic_search.search_chunks(query, limit*500)
+
+        results = {
+            kw[0] : {'kw_score': i}
+            for i, kw in enumerate(kw_scores, 1)
+        }
+        for i, sm in enumerate(sm_scores, 1):
+            id = sm['id']
+            if id not in results:
+                results[id] = {}
+            results[id]['title'] = sm['title']
+            results[id]['document'] = sm['document']
+            results[id]['sm_score'] = i
+
+        for res in results:
+            current_res = results[res]
+            current_res['rrf_score'] = rrf_score(current_res.get('kw_score', 10000), k) + rrf_score(current_res.get('sm_score', 10000), k)
+
+        return dict(sorted(results.items(), key=lambda item: item[1]['rrf_score'], reverse=True)[:limit])
+
+def normalize(scores: list) -> list:
+    if not scores:
+        return []
+
+    min_score, max_score = min(scores), max(scores)
+    if min_score == max_score:
+        return [1.0] * len(scores)
+
+    return [(score - min_score) / (max_score - min_score) for score in scores]
+
+def hybrid_score(bm25_score: float, semantic_score: float, alpha: float = 0.5) -> float:
+    return alpha * bm25_score + (1 - alpha) * semantic_score
+
+def rrf_score(rank: int, k: int = 60) -> float:
+    return 1 / (k + rank)
+import string
+import pickle
+import math
+from collections import Counter, defaultdict
+from nltk.stem import PorterStemmer
+from lib.search_utils import load_movies, load_stopwords, CACHE_DIR, BM25_B, BM25_K1
+
+_PUNCT_TABLE = str.maketrans('', '', string.punctuation)
+
+def _clean(text: str) -> str:
+    return text.lower().translate(_PUNCT_TABLE)
+
+_STOPWORDS = {_clean(sw) for sw in load_stopwords()}
+_STEMMER = PorterStemmer()
+
+def _tokens(text: str) -> list[str]:
+    clean_tokens = [t for t in _clean(text).split() if t not in _STOPWORDS]
+    return [_STEMMER.stem(t) for t in clean_tokens]
+
+def _tokenize_term(term: str) -> str:
+    tokens = _tokens(term)
+    if len(tokens) != 1:
+        raise ValueError(f"Expected a single token, got {len(tokens)}: {tokens}")
+    return tokens[0]
+
+CACHE_FILES = {
+    "index.pkl": "index",
+    "docmap.pkl": "docmap",
+    "term_frequencies.pkl": "term_frequencies",
+    "doc_lengths.pkl": "doc_lengths",
+}
+
+class InvertedIndex:
+    def __init__(self) -> None:
+        self.index: dict[str, set[int]] = {}
+        self.docmap: dict[int, dict] = {}
+        self.term_frequencies: dict[int, Counter] = {}
+        self.doc_lengths: dict = {}
+        self.index_path = CACHE_DIR / 'index.pkl'
+        self.docmap_path = CACHE_DIR / 'docmap.pkl'
+        self.term_frequencies_path = CACHE_DIR / 'term_frequencies.pkl'
+        self.doc_lengths_path = CACHE_DIR / 'doc_lengths.pkl'
+
+    def __add_document(self, doc_id: int, text: str) -> None:
+        tokens = _tokens(text)
+        for token in tokens:
+            self.index.setdefault(token, set()).add(doc_id)
+        self.term_frequencies.setdefault(doc_id, Counter()).update(tokens)
+        self.doc_lengths[doc_id] = len(tokens)
+
+    def get_documents(self, term: str) -> list[int]:
+        return sorted(self.index.get(term, set()))
+
+    def build(self) -> None:
+        movies: list[dict] = load_movies()
+        for movie in movies:
+            self.__add_document(movie['id'], f'{movie["title"]} {movie["description"]}')
+            self.docmap[movie['id']] = movie
+
+    def save(self) -> None:
+        # First make sure cache dir exists
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+        for filename, attr in CACHE_FILES.items():
+            with open(CACHE_DIR / filename, 'wb') as f:
+                pickle.dump(getattr(self, attr), f)
+
+    def load(self) -> None:
+        for filename, attr in CACHE_FILES.items():
+            with open(CACHE_DIR / filename, 'rb') as f:
+                setattr(self, attr, pickle.load(f))
+
+
+    def search(self, query: str, limit: int = 5) -> list[dict]:
+        if limit <= 0:
+            return []
+        matches: list[dict] = []
+        seen: set[int] = set()
+
+        for token in _tokens(query):
+            for doc_id in self.get_documents(token):
+                if doc_id in seen:
+                    continue
+
+                seen.add(doc_id)
+                matches.append(self.docmap[doc_id])
+                if len(matches) >= limit:
+                    return matches
+        return matches
+
+    def _doc_freq(self, token: str) -> int:
+        return len(self.index.get(token, set()))
+
+    def get_tf(self, doc_id: int, term: str) -> int:
+        token = _tokenize_term(term)
+        return self.term_frequencies.get(doc_id, Counter())[token]
+
+    def get_idf(self, term: str) -> float:
+        token = _tokenize_term(term)
+        total_doc_count = len(self.docmap)
+        term_match_doc_count = self._doc_freq(token)
+        return math.log((total_doc_count + 1) / (term_match_doc_count + 1))
+
+    def get_tf_idf(self, doc_id: int, term: str) -> float:
+        return self.get_tf(doc_id, term) * self.get_idf(term)
+
+    def get_bm25_idf(self, term: str) -> float:
+        token = _tokenize_term(term)
+        total_doc_count = len(self.docmap)
+        term_match_doc_count = self._doc_freq(token)
+        return math.log((total_doc_count - term_match_doc_count + 0.5) / (term_match_doc_count + 0.5) + 1)
+
+    def __get_avg_doc_length(self) -> float:
+        if len(self.doc_lengths) == 0:
+            return 0.0
+        return sum(self.doc_lengths.values()) / len(self.doc_lengths)
+
+    def get_bm25_tf(self, doc_id: int, term: str, k1: float = BM25_K1, b: float = BM25_B) -> float:
+        tf = self.get_tf(doc_id, term)
+        if self.__get_avg_doc_length() > 0:
+            length_norm = 1 - b + b * (self.doc_lengths.get(doc_id, 0) / self.__get_avg_doc_length())
+        else:
+            length_norm = 1
+        return (tf * (k1 + 1)) / (tf + k1 * length_norm)
+
+    def bm25(self, doc_id: int, term: str) -> float:
+        return self.get_bm25_tf(doc_id, term) * self.get_bm25_idf(term)
+
+    def bm25_search(self, query: str, limit: int = 5) -> list[tuple[int, float]]:
+        query_tokens = _tokens(query)
+        scores: dict[int, float] = defaultdict(float)
+        for token in query_tokens:
+            index = self.index.get(token, set())
+            for doc_id in index:
+                scores[doc_id] += self.bm25(doc_id, token)
+        return sorted(scores.items(), key=lambda item: item[1], reverse=True)[:limit]
+
+
+
+def build_command() -> InvertedIndex:
+    ii = InvertedIndex()
+    ii.build()
+    ii.save()
+    return ii
+
+import os
+from textwrap import dedent
+from dotenv import load_dotenv
+from openai import OpenAI
+from openai.types.chat import ChatCompletionMessageParam
+
+def ask_ai(query: str, enhancement: str):
+    load_dotenv()
+    api_key = os.environ.get('OPENROUTER_API_KEY')
+    if not api_key:
+        raise RuntimeError('OPENROUTER_API_KEY environment variable not set')
+
+    client = OpenAI(base_url='https://openrouter.ai/api/v1', api_key=api_key)
+
+    match enhancement:
+        case 'spell':
+            content = f"""\
+            Fix any spelling errors in the user-provided movie search query below.
+            Correct only clear, high-confidence typos. Do not rewrite, add, remove, or reorder words.
+            Preserve punctuation and capitalization unless a change is required for a typo fix.
+            If there are no spelling errors, or if you're unsure, output the original query unchanged.
+            Output only the final query text, nothing else.
+            User query: "{query}"
+            """
+        case 'rewrite':
+            content = f"""\
+            Rewrite the user-provided movie search query below to be more specific and searchable.
+
+            Consider:
+            - Common movie knowledge (famous actors, popular films)
+            - Genre conventions (horror = scary, animation = cartoon)
+            - Keep the rewritten query concise (under 10 words)
+            - It should be a Google-style search query, specific enough to yield relevant results
+            - Don't use boolean logic
+
+            Examples:
+            - "that bear movie where leo gets attacked" -> "The Revenant Leonardo DiCaprio bear attack"
+            - "movie about bear in london with marmalade" -> "Paddington London marmalade"
+            - "scary movie with bear from few years ago" -> "bear horror movie 2015-2020"
+
+            If you cannot improve the query, output the original unchanged.
+            Output only the rewritten query text, nothing else.
+
+            User query: "{query}"
+            """
+
+    messages: list[ChatCompletionMessageParam] = [
+        {
+            "role": "user",
+            "content": dedent(content),
+        }
+    ]
+    response = client.chat.completions.create(model='openrouter/free', messages=messages)
+    corrected = (response.choices[0].message.content or query).strip().strip('"')
+    return corrected
+import json
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+CACHE_DIR = PROJECT_ROOT / 'cache'
+BM25_K1 = 1.5
+BM25_B = 0.75
+
+def load_movies() -> list[dict]:
+    with open(PROJECT_ROOT / 'data' / 'movies.json', 'r') as f:
+        return json.load(f)['movies']
+
+def load_stopwords() -> list[str]:
+    with open(PROJECT_ROOT / 'data' / 'stopwords.txt', 'r') as f:
+        return f.read().splitlines()
+import numpy as np
+from sentence_transformers import SentenceTransformer
+from lib.search_utils import CACHE_DIR, load_movies
+
+def cosine_similarity(vec1: np.ndarray, vec2: np.ndarray) -> float:
+    dot_product = np.dot(vec1, vec2)
+    norm1 = np.linalg.norm(vec1)
+    norm2 = np.linalg.norm(vec2)
+
+    if norm1 == 0 or norm2 == 0:
+        return 0.0
+
+    return dot_product / (norm1 * norm2)
+
+class SemanticSearch:
+    def __init__(self, model_name: str = 'all-MiniLM-L6-v2') -> None:
+        self.model = SentenceTransformer(model_name)
+        self.embeddings = None
+        self.embeddings_path = CACHE_DIR / 'movie_embeddings.npy'
+        self.documents = None
+        self.document_map = None
+
+    def generate_embedding(self, text: str) -> np.ndarray:
+        if not text.strip():
+            raise ValueError('Text must not be empty or whitespace.')
+        return self.model.encode([text])[0]
+
+    def build_embeddings(self, documents: list[dict]) -> np.ndarray:
+        self.documents = documents
+        self.document_map = {}
+        movies = []
+        for doc in documents:
+            self.document_map[doc['id']] = doc
+            movies.append(f'{doc["title"]}: {doc["description"]}')
+        self.embeddings = self.model.encode(movies, show_progress_bar=True)
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        np.save(self.embeddings_path, self.embeddings)
+        return self.embeddings
+
+    def load_or_create_embeddings(self, documents: list[dict]) -> np.ndarray:
+        if self.embeddings_path.exists():
+            self.embeddings = np.load(self.embeddings_path)
+
+            if len(self.embeddings) == len(documents):
+                self.documents = documents
+                self.document_map = {}
+                for doc in documents:
+                    self.document_map[doc['id']] = doc
+                return self.embeddings
+
+        return self.build_embeddings(documents)
+
+    def search(self, query: str, limit: int) -> list[dict]:
+        if self.embeddings is None or self.documents is None:
+            raise ValueError('No embeddings loaded. Call `load_or_create_embeddings` first.')
+
+        query_embedding = self.generate_embedding(query)
+        scores = [
+            (cosine_similarity(query_embedding, emb), doc)
+            for emb, doc in zip(self.embeddings, self.documents)
+        ]
+        scores.sort(key=lambda item: item[0], reverse=True)
+
+        return [
+            {'score': score, 'title': doc['title'], 'description': doc['description']}
+            for score, doc in scores[:limit]
+        ]
+
+
+def verify_model() -> None:
+    model = SemanticSearch().model
+    print(f'Model loaded: {model}')
+    print(f'Max sequence length: {model.max_seq_length}')
+
+def verify_embeddings() -> None:
+    ss = SemanticSearch()
+    movies = load_movies()
+    embeddings = ss.load_or_create_embeddings(movies)
+    documents = ss.documents
+
+    print(f"Number of docs:   {len(documents)}")
+    print(f"Embeddings shape: {embeddings.shape[0]} vectors in {embeddings.shape[1]} dimensions")
+
+def embed_text(text: str) -> None:
+    ss = SemanticSearch()
+    embedding = ss.generate_embedding(text)
+    print(f'Text: {text}')
+    print(f'First 3 dimensions: {embedding[:3]}')
+    print(f'Dimensions: {embedding.shape[0]}')
+
+def embed_query_text(query: str) -> None:
+    ss = SemanticSearch()
+    embedding = ss.generate_embedding(query)
+
+    print(f"Query: {query}")
+    print(f"First 3 dimensions: {embedding[:3]}")
+    print(f"Shape: {embedding.shape}")
+
+def semantic_search(query: str, limit: int) -> None:
+    ss = SemanticSearch()
+    movies = load_movies()
+    ss.load_or_create_embeddings(movies)
+    results = ss.search(query, limit)
+
+    for i, res in enumerate(results, 1):
+        desc = res['description']
+        desc = desc if len(desc) <= 100 else desc[:100] + '...'
+        print(f'{i}. {res["title"]} (score: {res["score"]:.4f})')
+        print(f'    {desc}\n')
+import argparse
+
+from lib.semantic_search import embed_query_text, embed_text, verify_embeddings, verify_model, semantic_search
+from lib.chunk_semantic_search import chunk_text, chunked_semantic_search, embed_chunks, semantic_chunk_text
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Semantic Search CLI")
+    subparsers = parser.add_subparsers(dest='command', help='Available commands')
+
+    text_parser = subparsers.add_parser('embed-text', help='Embed text.')
+    text_parser.add_argument('text', type=str, help='Text to be embedded.')
+
+    query_parser = subparsers.add_parser('embed-query', help='Embed text.')
+    query_parser.add_argument('query', type=str, help='Query to be embedded.')
+
+    subparsers.add_parser('verify', help='Verify model.')
+    subparsers.add_parser('verify-embeddings', help='Verify embeddings.')
+
+    search_parser = subparsers.add_parser('search', help='Search movies using semantic search.')
+    search_parser.add_argument('query', type=str, help='Search query')
+    search_parser.add_argument('--limit', type=int, default=5, help='Max results')
+
+    chunk_parser = subparsers.add_parser('chunk', help='Chunk given text into smaller pieces.')
+    chunk_parser.add_argument('text', type=str, help='Text to chunk.')
+    chunk_parser.add_argument('--chunk-size', type=int, default=200, help='Chunk size in words.')
+    chunk_parser.add_argument('--overlap', type=int, default=40, help='Chunk overlap size in words.')
+
+    semantic_chunk_parser = subparsers.add_parser('semantic-chunk', help='Chunk semantically given text into smaller pieces.')
+    semantic_chunk_parser.add_argument('text', type=str, help='Text to chunk.')
+    semantic_chunk_parser.add_argument('--max-chunk-size', type=int, default=4, help='Max chunk size in sentences.')
+    semantic_chunk_parser.add_argument('--overlap', type=int, default=0, help='Chunk overlap size in sentences.')
+
+    subparsers.add_parser('embed-chunks', help='Create chunk embeddings.')
+
+    search_chunked_parser = subparsers.add_parser('search-chunked', help='Search movies using chunked semantic search.')
+    search_chunked_parser.add_argument('query', type=str, help='Search query')
+    search_chunked_parser.add_argument('--limit', type=int, default=5, help='Max results')
+
+    args = parser.parse_args()
+
+
+    match args.command:
+        case 'embed-text':
+            embed_text(args.text)
+        case 'embed-query':
+            embed_query_text(args.query)
+
+        case 'search':
+            semantic_search(args.query, args.limit)
+
+        case 'chunk':
+            chunks = chunk_text(args.text, args.chunk_size, args.overlap)
+            print(f'Chunking {len(args.text)} characters')
+            for i, chunk in enumerate(chunks, 1):
+                print(f'{i}. {chunk}')
+
+        case 'semantic-chunk':
+            chunks = semantic_chunk_text(args.text, args.max_chunk_size, args.overlap)
+            print(f'Semantically chunking {len(args.text)} characters')
+            for i, chunk in enumerate(chunks, 1):
+                print(f'{i}. {chunk}')
+
+        case 'embed-chunks':
+            embeds = embed_chunks()
+            print(f"Generated {len(embeds)} chunked embeddings")
+
+        case 'search-chunked':
+            chunked_semantic_search(args.query, args.limit)
+
+        case 'verify':
+            verify_model()
+        case 'verify-embeddings':
+            verify_embeddings()
+        case _:
+            parser.print_help()
+            raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
+import os
+from dotenv import load_dotenv
+from openai import OpenAI
+from openai.types.chat import ChatCompletionMessageParam
+
+
+load_dotenv()
+api_key = os.environ.get("OPENROUTER_API_KEY")
+if not api_key:
+    raise RuntimeError("OPENROUTER_API_KEY environment variable not set")
+
+client = OpenAI(
+    base_url="https://openrouter.ai/api/v1",
+    api_key=api_key,
+)
+
+messages: list[ChatCompletionMessageParam] = [
+    {
+        "role": "user",
+        "content": "Why is Boot.dev such a great place to learn about RAG? Use one paragraph maximum.",
+    }
+]
+
+response = client.chat.completions.create(model='openrouter/free', messages=messages)
+print(response.choices[0].message.content)
+print(f'Prompt tokens: {response.usage.prompt_tokens}')
+print(f'Response tokens: {response.usage.completion_tokens}')
