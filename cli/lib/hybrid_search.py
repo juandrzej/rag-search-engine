@@ -34,7 +34,7 @@ class HybridSearch:
             if sm_score['id'] not in results:
                 results[sm_score['id']] = {}
             results[sm_score['id']]['title'] = sm_score['title']
-            results[sm_score['id']]['document'] = sm_score['document']
+            results[sm_score['id']]['description'] = sm_score['description']
             results[sm_score['id']]['sm_score'] = sm_n_score
 
         for res in results:
@@ -60,6 +60,7 @@ class HybridSearch:
             if id not in results:
                 results[id] = {}
             results[id]['title'] = sm['title']
+            results[id]['description'] = sm['description']
             results[id]['document'] = sm['document']
             results[id]['sm_score'] = i
 

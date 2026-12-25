@@ -1,9 +1,12 @@
 import os
+import json
+from time import sleep
 from functools import cache
 from textwrap import dedent
 from dotenv import load_dotenv
 from openai import OpenAI
 from openai.types.chat import ChatCompletionMessageParam
+from sentence_transformers import CrossEncoder
 
 @cache
 def get_client() -> OpenAI:
@@ -16,7 +19,7 @@ def get_client() -> OpenAI:
 
 
 
-def ask_ai(query: str, enhancement: str) -> str:
+def enhance_query(query: str, enhancement: str) -> str:
     client = get_client()
 
     match enhancement:
@@ -70,12 +73,101 @@ def ask_ai(query: str, enhancement: str) -> str:
         case _:
             raise ValueError(f'Unknown enhancement method: {enhancement}')
 
-    messages: list[ChatCompletionMessageParam] = [
-        {
-            'role': 'user',
-            'content': dedent(content),
-        }
-    ]
+    messages: list[ChatCompletionMessageParam] = [{'role': 'user', 'content': dedent(content)}]
     response = client.chat.completions.create(model='openrouter/free', messages=messages)
-    corrected = (response.choices[0].message.content or query).strip().strip('"')
-    return corrected
+    return (response.choices[0].message.content or query).strip().strip('"')
+
+def rerank(query: str, method: str, results: dict, limit: int) -> dict:
+    match method:
+        case 'individual':
+            client = get_client()
+            for result in results.values():
+                doc = result['document']
+                content = f"""\
+                Rate how well this movie matches the search query.
+
+                Query: "{query}"
+                Movie: {doc.get("title", "")} - {doc.get("description", "")}
+
+                Consider:
+                - Direct relevance to query
+                - User intent (what they're looking for)
+                - Content appropriateness
+
+                Rate 0-10 (10 = perfect match).
+                Output ONLY the number in your response, no other text or explanation.
+
+                Score:"""
+
+                messages: list[ChatCompletionMessageParam] = [{'role': 'user', 'content': dedent(content)}]
+                response = client.chat.completions.create(model='openrouter/free', messages=messages)
+                corrected = (response.choices[0].message.content or query).strip().strip('"')
+                try:
+                    corrected = float(corrected)
+                except ValueError:
+                    corrected = 0.0
+
+                result['rerank_score'] = corrected
+                sleep(3)
+
+            return dict(sorted(results.items(), key=lambda item: item[1]['rerank_score'], reverse=True)[:limit])
+
+
+        case 'batch':
+            client = get_client()
+            doc_list_str = "\n".join(
+                f"ID: {r['document']['id']} | {r['title']}: {r['document']['description'][:300]}"
+                for r in results.values()
+            )
+
+            content = f"""\
+            Rank the movies listed below by relevance to the following search query.
+
+            Query: "{query}"
+
+            Movies:
+            {doc_list_str}
+
+            Return the movie IDs in order of relevance, best match first.
+
+            Your response must be a raw JSON array of integers.
+            Do not wrap the JSON in Markdown. Do not use a ```json code block.
+            Do not include any explanatory text.
+
+            For example:
+            [75, 12, 34, 2, 1]
+
+            Ranking:"""
+
+            messages: list[ChatCompletionMessageParam] = [{'role': 'user', 'content': dedent(content)}]
+            response = client.chat.completions.create(model='openrouter/free', messages=messages)
+            try:
+                reranked_ids = json.loads(response.choices[0].message.content or '[]')
+            except json.JSONDecodeError:
+                reranked_ids = []
+
+            for i, doc_id in enumerate(reranked_ids, 1):
+                if doc_id in results:
+                    results[doc_id]['rerank_score'] = i
+
+            fallback = len(results) + 1
+            return dict(sorted(results.items(), key=lambda item: item[1].get('rerank_score', fallback), reverse=False)[:limit])
+
+
+        case 'cross_encoder':
+            pairs = []
+            for res in results.values():
+                doc = res.get("document", {})
+                pairs.append([query, f'{doc.get("title", "")} - {doc.get("description", "")}'])
+
+            cross_encoder = CrossEncoder('cross-encoder/ms-marco-TinyBERT-L2-v2')
+            scores = cross_encoder.predict(pairs)
+            for score, res in zip(scores, results.values()):
+                res['rerank_score'] = float(score)
+
+            return dict(sorted(results.items(), key=lambda item: item[1].get('rerank_score', 0.0), reverse=True)[:limit])
+
+
+        case _:
+            raise ValueError(f'Unknown rerank method: {method}')
+

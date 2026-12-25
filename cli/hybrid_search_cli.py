@@ -2,7 +2,7 @@ import argparse
 
 from lib.search_utils import load_movies
 from lib.hybrid_search import HybridSearch, normalize
-from lib.query_enhancement import ask_ai
+from lib.query_enhancement import enhance_query, rerank
 
 def main() -> None:
     parser = argparse.ArgumentParser(description='Hybrid Search CLI')
@@ -21,6 +21,7 @@ def main() -> None:
     rrf_parser.add_argument('-k', type=int, default=60, help='K (importance of top vs bot results)')
     rrf_parser.add_argument('--limit', type=int, default=5, help='Max results')
     rrf_parser.add_argument('--enhance', type=str, choices=['spell', 'rewrite', 'expand'], help='Query enhancement method')
+    rrf_parser.add_argument('--rerank-method', type=str, choices=['individual', 'batch', 'cross_encoder'], help='Reranking method')
 
     args = parser.parse_args()
 
@@ -40,19 +41,34 @@ def main() -> None:
                 print(f'{i}. {res["title"]}')
                 print(f'    Hybrid Score: {res["hybrid_score"]:.3f}')
                 print(f'    BM25: {res["kw_score"]:.3f}, Semantic: {res["sm_score"]:.3f}')
-                print(f'    {res["document"]}...')
+                print(f'    {res["description"]}...')
 
         case 'rrf-search':
             query = args.query
             if args.enhance:
-                query = ask_ai(args.query, args.enhance)
+                query = enhance_query(args.query, args.enhance)
                 print(f"Enhanced query ({args.enhance}): '{args.query}' -> '{query}'\n")
-            results = hs.rrf_search(query, args.k, args.limit)
+
+            if args.rerank_method:
+                results = hs.rrf_search(query, args.k, args.limit * 5)
+                print(f'Re-ranking top {args.limit} results using {args.rerank_method} method...')
+                results = rerank(query, args.rerank_method, results, args.limit)
+            else:
+                results = hs.rrf_search(query, args.k, args.limit)
+
+            print(f"Reciprocal Rank Fusion Results for '{args.query}' (k={args.k}):")
             for i, res in enumerate(results.values(), 1):
                 print(f'{i}. {res["title"]}')
+                if 'rerank_score' in res:
+                    if args.rerank_method == 'individual':
+                        print(f'    Re-rank Score: {res["rerank_score"]:.3f}/10')
+                    elif args.rerank_method == 'batch':
+                        print(f'    Re-rank Rank: {res["rerank_score"]}')
+                    else:
+                        print(f'    Cross Encoder Score: {res["rerank_score"]:.3f}')
                 print(f'    RRF Score: {res["rrf_score"]:.3f}')
                 print(f'    BM25 Rank: {res.get("kw_score", None)}, Semantic Rank: {res.get("sm_score", None)}')
-                print(f'    {res["document"]}...')
+                print(f'    {res["description"]}...')
 
         case _:
             parser.print_help()

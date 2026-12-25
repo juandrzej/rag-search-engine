@@ -63,7 +63,7 @@ class ChunkedSemanticSearch(SemanticSearch):
                     }
                     for j in range(len(current_chunks))
                 ]
-            )
+           )
 
         self.chunk_embeddings = self.model.encode(chunks, show_progress_bar=True)
 
@@ -115,7 +115,8 @@ class ChunkedSemanticSearch(SemanticSearch):
                 {
                 'id': self.documents[id]['id'],
                 'title': self.documents[id]['title'],
-                'document': self.documents[id]['description'][:100],
+                'description': self.documents[id]['description'][:100],
+                'document': self.documents[id],
                 'score': round(score, 3),
             }
             for id, score in best_chunks.items()
@@ -136,7 +137,7 @@ def chunked_semantic_search(query: str, limit: int) -> None:
     for i, res in enumerate(results, 1):
         title = res['title']
         score = res['score']
-        document = res['document']
+        description = res['description']
 
         print(f"\n{i}. {title} (score: {score:.4f})")
-        print(f"   {document}...")
+        print(f"   {description}...")
