@@ -171,3 +171,51 @@ def rerank(query: str, method: str, results: dict, limit: int) -> dict:
         case _:
             raise ValueError(f'Unknown rerank method: {method}')
 
+def llm_eval(query: str, results: dict) -> dict:
+    if not results or not query:
+        return results
+
+    client = get_client()
+    formatted_results = [
+        f"- Title: {r['title']}\n - Description: {r['document']['description'][:300]}\n"
+        for r in results.values()
+    ]
+
+    content = f"""\n
+    Rate how relevant each result is to this query on a 0-3 scale:
+
+    Query: "{query}"
+
+    Results:
+    {chr(10).join(formatted_results)}
+
+    Scale:
+    - 3: Highly relevant
+    - 2: Relevant
+    - 1: Marginally relevant
+    - 0: Not relevant
+
+    Do NOT give any numbers other than 0, 1, 2, or 3.
+
+    Return ONLY the scores in the same order you were given the documents. Return a valid JSON list, nothing else. For example:
+
+    [2, 0, 3, 2, 0, 1]"""
+
+    messages: list[ChatCompletionMessageParam] = [{'role': 'user', 'content': dedent(content)}]
+    response = client.chat.completions.create(model='openrouter/free', messages=messages)
+    try:
+        scores = json.loads(response.choices[0].message.content or '')
+    except json.JSONDecodeError as exc:
+        raise ValueError('Evaluator did not return valid JSON') from exc
+
+    if (
+        not isinstance(scores, list)
+        or len(scores) != len(results)
+        or any(type(score) is not int or not 0 <= score <=3 for score in scores)
+    ):
+        raise ValueError('Expected one integer score from 0 to 3 per results.')
+
+    for score, res in zip(scores, results.values()):
+        res['eval_score'] = f'{score}/3'
+
+    return results

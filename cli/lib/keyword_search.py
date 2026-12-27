@@ -1,9 +1,12 @@
 import string
 import pickle
 import math
+import logging
 from collections import Counter, defaultdict
 from nltk.stem import PorterStemmer
 from lib.search_utils import load_movies, load_stopwords, CACHE_DIR, BM25_B, BM25_K1
+
+log = logging.getLogger('keyword')
 
 _PUNCT_TABLE = str.maketrans('', '', string.punctuation)
 
@@ -147,6 +150,7 @@ class InvertedIndex:
 
     def bm25_search(self, query: str, limit: int = 5) -> list[tuple[int, float]]:
         query_tokens = _tokens(query)
+        log.debug('query after tokenization: %r', query_tokens)
         scores: dict[int, float] = defaultdict(float)
         for token in query_tokens:
             index = self.index.get(token, set())

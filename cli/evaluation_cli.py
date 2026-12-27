@@ -9,7 +9,15 @@ def precision_at_k(retrieved: list[str], relevant: list[str]) -> float:
         return 0.0
     return len(set(retrieved).intersection(set(relevant))) / len(set(retrieved))
 
+def recall_at_k(retrieved: list[str], relevant: list[str]) -> float:
+    if not relevant:
+        return 0.0
+    return len(set(retrieved).intersection(set(relevant))) / len(set(relevant))
 
+def f1_score(precision: float, recall: float) -> float:
+    if not precision or not recall:
+        return 0.0
+    return 2 * (precision * recall) / (precision + recall)
 
 def main() -> None:
     parser = argparse.ArgumentParser(description='Search Evaluation CLI')
@@ -36,9 +44,14 @@ def main() -> None:
 
         rrf_results = hs.rrf_search(query, 60, limit)
         retrieved = [res.get('title', '') for res in rrf_results.values()]
+        precision = precision_at_k(retrieved, relevant)
+        recall = recall_at_k(retrieved, relevant)
+        curr_f1_score = f1_score(precision, recall)
 
         print(f' - Query: {query}')
-        print(f'   - Precision@{limit}: {precision_at_k(retrieved, relevant):.4f}')
+        print(f'   - Precision@{limit}: {precision:.4f}')
+        print(f'   - Recall@{limit}: {recall:.4f}')
+        print(f'   - F1 Score: {curr_f1_score:.4f}')
         print(f'   - Retrieved: {", ".join(retrieved)}')
         print(f'   - Relevant: {", ".join(relevant)}\n')
 
