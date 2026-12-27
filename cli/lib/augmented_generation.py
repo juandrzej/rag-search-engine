@@ -1,9 +1,16 @@
 from openai.types.chat import ChatCompletionMessageParam
 from lib.query_enhancement import get_client
 
-def gen_rag_answer(query: str, docs: list[str]) -> str:
+def _complete(prompt: str) -> str:
     client = get_client()
+    messages: list[ChatCompletionMessageParam] = [{'role': 'user', 'content': prompt}]
+    response = client.chat.completions.create(model='openrouter/free', messages=messages)
+    content = response.choices[0].message.content
+    if not content:
+        raise RuntimeError('LLM returned an empty response')
+    return content.strip()
 
+def gen_rag(query: str, docs: list[str]) -> str:
     prompt = f"""
     You are a RAG agent for Webflyx, a movie streaming service.
     Your task is to provide a natural-language answer to the user's query based on documents retrieved during search.
@@ -16,10 +23,70 @@ def gen_rag_answer(query: str, docs: list[str]) -> str:
 
     Answer:"""
 
-    messages: list[ChatCompletionMessageParam] = [{'role': 'user', 'content': prompt}]
-    response = client.chat.completions.create(model='openrouter/free', messages=messages)
-    content = response.choices[0].message.content
-    
-    if not content:
-        raise RuntimeError('LLM returned an empty response')
-    return content.strip()
+    return _complete(prompt)
+
+
+def gen_summarize(query: str, docs: list[str]) -> str:
+    prompt = f"""Provide information useful to the query below by synthesizing data from multiple search results in detail.
+
+    The goal is to provide comprehensive information so that users know what their options are.
+    Your response should be information-dense and concise, with several key pieces of information about the genre, plot, etc. of each movie.
+
+    This should be tailored to Webflyx users. Webflyx is a movie streaming service.
+
+    Query: {query}
+
+    Search results:
+    {'\n'.join(docs)}
+
+    Provide a comprehensive 3–4 sentence answer that combines information from multiple sources:"""
+
+    return _complete(prompt)
+
+def gen_citations(query: str, docs: list[str]) -> str:
+    prompt = f"""Answer the query below and give information based on the provided documents.
+
+    The answer should be tailored to users of Webflyx, a movie streaming service.
+    If not enough information is available to provide a good answer, say so, but give the best answer possible while citing the sources available.
+
+    Query: {query}
+
+    Documents:
+    {'\n'.join(docs)}
+
+    Instructions:
+    - Provide a comprehensive answer that addresses the query
+    - Cite sources in the format [1], [2], etc. when referencing information
+    - If sources disagree, mention the different viewpoints
+    - If the answer isn't in the provided documents, say "I don't have enough information"
+    - Be direct and informative
+
+    Answer:"""
+
+    return _complete(prompt)
+
+def gen_answer(query: str, docs: list[str]) -> str:
+    prompt = f"""Answer the user's question based on the provided movies that are available on Webflyx, a streaming service.
+
+    Question: {query}
+
+    Documents:
+    {'\n'.join(docs)}
+
+    Instructions:
+    - Answer questions directly and concisely
+    - Be casual and conversational
+    - Don't be cringe or hype-y
+    - Talk like a normal person would in a chat conversation
+    - Use only information from the documents
+    - If the answer isn't in the documents, say "I don't have enough information"
+    - Cite sources when possible
+
+    Guidance on types of questions:
+    - Factual questions: Provide a direct answer
+    - Analytical questions: Compare and contrast information from the documents
+    - Opinion-based questions: Acknowledge subjectivity and provide a balanced view
+
+    Answer:"""
+
+    return _complete(prompt)
