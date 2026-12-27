@@ -91,6 +91,10 @@ class InvertedIndex:
     def _doc_freq(self, token: str) -> int:
         return len(self.index.get(token, set()))
 
+    def __get_tf(self, doc_id: int, term: str) -> int:
+        # ALREADY TOKENIZED VERSION
+        return self.term_frequencies.get(doc_id, Counter())[term]
+
     def get_tf(self, doc_id: int, term: str) -> int:
         token = _tokenize_term(term)
         return self.term_frequencies.get(doc_id, Counter())[token]
@@ -110,6 +114,12 @@ class InvertedIndex:
         term_match_doc_count = self._doc_freq(token)
         return math.log((total_doc_count - term_match_doc_count + 0.5) / (term_match_doc_count + 0.5) + 1)
 
+    def __get_bm25_idf(self, term: str) -> float:
+        # ALREADY TOKENIZED VERSION
+        total_doc_count = len(self.docmap)
+        term_match_doc_count = self._doc_freq(term)
+        return math.log((total_doc_count - term_match_doc_count + 0.5) / (term_match_doc_count + 0.5) + 1)
+
     def __get_avg_doc_length(self) -> float:
         if len(self.doc_lengths) == 0:
             return 0.0
@@ -123,8 +133,17 @@ class InvertedIndex:
             length_norm = 1
         return (tf * (k1 + 1)) / (tf + k1 * length_norm)
 
+    def __get_bm25_tf(self, doc_id: int, term: str, k1: float = BM25_K1, b: float = BM25_B) -> float:
+        # ALREADY TOKENIZED VERSION
+        tf = self.__get_tf(doc_id, term)
+        if self.__get_avg_doc_length() > 0:
+            length_norm = 1 - b + b * (self.doc_lengths.get(doc_id, 0) / self.__get_avg_doc_length())
+        else:
+            length_norm = 1
+        return (tf * (k1 + 1)) / (tf + k1 * length_norm)
+
     def bm25(self, doc_id: int, term: str) -> float:
-        return self.get_bm25_tf(doc_id, term) * self.get_bm25_idf(term)
+        return self.__get_bm25_tf(doc_id, term) * self.__get_bm25_idf(term)
 
     def bm25_search(self, query: str, limit: int = 5) -> list[tuple[int, float]]:
         query_tokens = _tokens(query)
