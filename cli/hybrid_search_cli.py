@@ -82,11 +82,10 @@ def main() -> None:
                 print(f'    BM25 Rank: {res.get("kw_score", None)}, Semantic Rank: {res.get("sm_score", None)}')
                 print(f'    {res["description"]}...')
 
-                if args.evaluate:
-                    results = llm_eval(query, results)
-                    for i, res in enumerate(results.values(), 1):
-                        print(f'{i}. {res["title"]}: {res["eval_score"]}')
-                    
+            if args.evaluate:
+                results = llm_eval(args.query, results)
+                for i, res in enumerate(results.values(), 1):
+                    print(f'{i}. {res["title"]}: {res["eval_score"]}')
 
         case _:
             parser.print_help()

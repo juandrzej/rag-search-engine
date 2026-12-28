@@ -17,6 +17,8 @@ class MultimodalSearch:
         return self.model.encode([image])[0]
 
     def search_with_image(self, path: str) -> list[dict]:
+        """Returns list of matched movies as a list.
+        Each lines has 'score', 'id', 'title' and 'description'."""
         img_embd = self.embed_image(path)
         scores = [
             (cosine_similarity(img_embd, emb), doc)
@@ -33,7 +35,9 @@ def verify_image_embedding(path: str) -> None:
     embedding = ms.embed_image(path)
     print(f'Embedding shape: {embedding.shape[0]} dimensions')
 
-def image_search_command(path: str) -> list:
+def image_search_command(path: str) -> list[dict]:
+    """Returns list of matched movies as a list.
+    Each lines has 'score', 'id', 'title' and 'description'."""
     ms = MultimodalSearch(load_movies())
     return ms.search_with_image(path)
 

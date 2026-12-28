@@ -63,9 +63,9 @@ def enhance_query(query: str, enhancement: str) -> str:
             Output only the additional terms; they will be appended to the original query.
 
             Examples:
-            - "scary bear movie" -> "scary horror grizzly bear movie terrifying film"
-            - "action movie with bear" -> "action thriller bear chase fight adventure"
-            - "comedy with bear" -> "comedy funny bear humor lighthearted"
+            - "scary bear movie" -> "horror grizzly terrifying film"
+            - "action movie with bear" -> "thriller chase fight adventure"
+            - "comedy with bear" -> "funny humor lighthearted"
 
             User query: "{query}"
             """
@@ -75,7 +75,9 @@ def enhance_query(query: str, enhancement: str) -> str:
 
     messages: list[ChatCompletionMessageParam] = [{'role': 'user', 'content': dedent(content)}]
     response = client.chat.completions.create(model='openrouter/free', messages=messages)
-    return (response.choices[0].message.content or query).strip().strip('"')
+    output = (response.choices[0].message.content or '').strip().strip('"')
+    return f'{query} {output}'.strip() if enhancement == 'expand' else output or query
+
 
 def rerank(query: str, method: str, results: dict, limit: int) -> dict:
     match method:

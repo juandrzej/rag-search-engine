@@ -33,9 +33,13 @@ class HybridSearch:
         for sm_score, sm_n_score in zip(sm_scores, sm_normalized_scores):
             if sm_score['id'] not in results:
                 results[sm_score['id']] = {}
-            results[sm_score['id']]['title'] = sm_score['title']
-            results[sm_score['id']]['description'] = sm_score['description']
             results[sm_score['id']]['sm_score'] = sm_n_score
+
+        for doc_id, res in results.items():
+            doc = self.idx.docmap[doc_id]
+            res['title'] = doc['title']
+            res['description'] = doc['description'][:100]
+            res['document'] = doc
 
         for res in results:
             current_res = results[res]
@@ -59,10 +63,13 @@ class HybridSearch:
             id = sm['id']
             if id not in results:
                 results[id] = {}
-            results[id]['title'] = sm['title']
-            results[id]['description'] = sm['description']
-            results[id]['document'] = sm['document']
             results[id]['sm_score'] = i
+
+        for doc_id, res in results.items():
+            doc = self.idx.docmap[doc_id]
+            res['title'] = doc['title']
+            res['description'] = doc['description'][:100]
+            res['document'] = doc
 
         for res in results:
             current_res = results[res]
